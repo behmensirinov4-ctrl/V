@@ -2,7 +2,7 @@
 Userbot (Telethon) mənbədən oxuyur:
 - BOX olan mesajlar → TARGET_BOX_ID kanalına
 - MOR~ÇANTA olan mesajlar → TARGET_MOR_ID kanalına
-- Userbot-un şəxsi hesabına "123" yazanda → hər iki kanala test mesajı
+- İstənilən yerdə (qrup/şəxsi) "123" yazanda → hər iki kanala test mesajı
 Hər ikisi Bot vasitəsilə düyməli göndərilir.
 """
 
@@ -221,7 +221,6 @@ async def process(msg_id: int):
             log.warning("Mesaj tapılmadı: id=%s", msg_id)
             return
 
-        # Köhnə mesajları filtrlə
         if message.date.timestamp() < START_TIME - 5:
             log.info("Köhnə mesaj, keçildi (id=%s)", msg_id)
             mark_seen(msg_id)
@@ -269,27 +268,32 @@ async def on_edited(event):
     asyncio.create_task(process(event.message.id))
 
 
-# Userbot-un özünə "123" yazanda hər iki kanala test mesajı
-@userbot.on(events.NewMessage(func=lambda e: e.is_private))
-async def on_private_message(event):
+@userbot.on(events.NewMessage())
+async def on_test_message(event):
+    if event.chat_id == SOURCE:
+        return
     text = (event.message.text or "").strip()
-    if text == "123":
-        log.info("Test mesajı: 123 → hər iki kanala göndərilir")
-        for mode, target in (("BOX", TARGET_BOX), ("MOR", TARGET_MOR)):
-            caption = format_caption(
-                f"TT-ID: @test\nBOX: 10/10\nRATIO: 1.00x\nİZLEYİCİ: 5\nŞANS: %100",
-                mode
-            )
-            await send_with_retry(
-                lambda t=target, c=caption: bot.send_message(
-                    chat_id=t,
-                    text=c,
-                    reply_markup={"inline_keyboard": [[{"text": BUTTON_TEXT, "url": "https://t.me/" + OWNER_TAG.lstrip('@')}]]},
-                    disable_web_page_preview=True,
-                ),
-                "test.send_message",
-            )
+    if text != "123":
+        return
+    log.info("Test mesajı: 123 → hər iki kanala göndərilir")
+    for mode, target in (("BOX", TARGET_BOX), ("MOR", TARGET_MOR)):
+        caption = format_caption(
+            f"TT-ID: @test\nBOX: 10/10\nRATIO: 1.00x\nİZLEYİCİ: 5\nŞANS: %100",
+            mode
+        )
+        await send_with_retry(
+            lambda t=target, c=caption: bot.send_message(
+                chat_id=t,
+                text=c,
+                reply_markup={"inline_keyboard": [[{"text": BUTTON_TEXT, "url": "https://t.me/" + OWNER_TAG.lstrip('@')}]]},
+                disable_web_page_preview=True,
+            ),
+            "test.send_message",
+        )
+    try:
         await event.reply("✅ Test mesajı hər iki kanala göndərildi")
+    except Exception:
+        pass
 
 
 async def handle_http(reader, writer):
