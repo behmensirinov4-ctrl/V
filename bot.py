@@ -33,30 +33,30 @@ def run_telethon():
 
         new_text = f"🔥 Yeni mesaj:\n{original}\n📌 @sizin_kanal"
 
-        # Mesajın altındakı düymələri (Yayına Git) götür
-        buttons = None
+        # Mənbə mesajındakı inline düymələri (Yayına Git) götür
+        reply_markup = None
         if event.message.reply_markup and event.message.reply_markup.rows:
-            inline_keyboard = []
+            rows = []
             for row in event.message.reply_markup.rows:
-                button_row = []
+                btn_row = []
                 for btn in row.buttons:
                     if hasattr(btn, "url") and btn.url:
-                        button_row.append({"text": btn.text, "url": btn.url})
-                if button_row:
-                    inline_keyboard.append(button_row)
+                        btn_row.append({
+                            "text": btn.text,
+                            "url": btn.url
+                        })
+                if btn_row:
+                    rows.append(btn_row)
 
-            if inline_keyboard:
-                buttons = {"inline_keyboard": inline_keyboard}
+            if rows:
+                reply_markup = {"inline_keyboard": rows}
 
-        # Hədəf qrupa göndər (düymələr varsa əlavə et)
-        if buttons:
-            await app.bot.send_message(
-                chat_id=TARGET_CHAT_ID,
-                text=new_text,
-                reply_markup=buttons
-            )
-        else:
-            await app.bot.send_message(chat_id=TARGET_CHAT_ID, text=new_text)
+        # Hədəf qrupa göndər
+        await app.bot.send_message(
+            chat_id=TARGET_CHAT_ID,
+            text=new_text,
+            reply_markup=reply_markup
+        )
 
     loop.run_until_complete(start_and_listen())
 
