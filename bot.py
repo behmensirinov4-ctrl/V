@@ -1,40 +1,95 @@
+
 import os
-from telethon import TelegramClient, events, Button
+import asyncio
+import logging
+
+from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
-API_ID = int(os.environ.get("API_ID"))
-API_HASH = os.environ.get("API_HASH")
-SESSION = os.environ.get("SESSION_STRING")
-SOURCE = int(os.environ.get("SOURCE_CHAT_ID"))
-TARGET = int(os.environ.get("TARGET_CHAT_ID"))
+# ==========================
+# AYARLAR
+# ==========================
 
-client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+SESSION_STRING = os.environ["SESSION_STRING"]
 
-@client.on(events.NewMessage(chats=SOURCE))
-async def handler(event):
-    text = event.message.text or ""
-    if not text:
-        return
+SOURCE_CHAT_ID = int(os.environ["SOURCE_CHAT_ID"])
+TARGET_CHAT_ID = int(os.environ["TARGET_CHAT_ID"])
 
-    # Mətni dəyişdir (istəsəniz buraya toxunmayın)
-    new_text = f"🔥 Yeni mesaj:\n{text}\n📌 @sizin_kanal"
+# ==========================
+# LOG SİSTEMİ
+# ==========================
 
-    # Düymələri götür
-    buttons = []
-    if event.message.reply_markup:
-        for row in event.message.reply_markup.rows:
-            btn_row = [Button.url(b.text, b.url) for b in row.buttons if getattr(b, "url", None)]
-            if btn_row:
-                buttons.append(btn_row)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
 
-    # Göndər (userbot özü göndərir, şəxsi hesab adı ilə görünür)
-    await client.send_message(TARGET, new_text, buttons=buttons or None)
-    print("Göndərildi:", new_text[:50])
+logger = logging.getLogger("USERBOT")
+
+# ==========================
+# TELEGRAM CLIENT
+# ==========================
+
+client = TelegramClient(
+    StringSession(SESSION_STRING),
+    API_ID,
+    API_HASH
+)
+
+# ==========================
+# YENİ MESAJLAR
+# ==========================
+
+@client.on(events.NewMessage(chats=SOURCE_CHAT_ID))
+async def new_message(event):
+    try:
+        # Mənbə botun düyməni əlavə etməsi üçün
+        # 3 saniyə gözləyirik
+        await asyncio.sleep(3)
+
+        # Mesajın son vəziyyətini götür
+        message = await client.get_messages(
+            SOURCE_CHAT_ID,
+            ids=event.message.id
+        )
+
+        if not message:
+            return
+
+        # Düymələri yoxla
+        if message.reply_markup:
+            logger.info("Düymə tapıldı 🔗")
+        else:
+            logger.info("Bu mesajda düymə yoxdur")
+
+        # Orijinal mesajı yönləndir
+        await client.forward_messages(
+            entity=TARGET_CHAT_ID,
+            messages=message
+        )
+
+        logger.info("Mesaj göndərildi ✅")
+
+    except Exception as error:
+        logger.error(f"Göndərmə xətası: {error}")
+
+# ==========================
+# BOTU İŞƏ SAL
+# ==========================
 
 async def main():
     await client.start()
-    print("Userbot işləyir...")
+
+    me = await client.get_me()
+
+    logger.info("Userbot aktivdir 🟢")
+    logger.info(f"Hesab: {me.first_name}")
+    logger.info(f"Mənbə kanal: {SOURCE_CHAT_ID}")
+    logger.info(f"Hədəf kanal: {TARGET_CHAT_ID}")
+
     await client.run_until_disconnected()
 
-with client:
+if __name__ == "__main__":
     client.loop.run_until_complete(main())
