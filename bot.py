@@ -1,6 +1,8 @@
 """
-Userbot (Telethon) mənbədən oxuyur, yalnız BOX olan mesajları
-formatlayıb Bot (python-telegram-bot) vasitəsilə düyməli göndərir.
+Userbot (Telethon) mənbədən oxuyur:
+- BOX olan mesajlar → TARGET_BOX_ID kanalına
+- MOR~ÇANTA olan mesajlar → TARGET_MOR_ID kanalına
+Hər ikisi Bot vasitəsilə düyməli göndərilir.
 """
 
 import asyncio
@@ -13,7 +15,6 @@ from collections import OrderedDict
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
-from telethon.helpers import add_surrogate
 from telethon.sessions import StringSession
 from telethon.tl.types import MessageMediaWebPage
 from telegram import Bot
@@ -48,7 +49,8 @@ API_HASH = require_env("API_HASH")
 SESSION_STRING = require_env("SESSION_STRING")
 BOT_TOKEN = require_env("BOT_TOKEN")
 SOURCE = parse_chat(require_env("SOURCE_CHAT_ID"))
-TARGET = parse_chat(require_env("TARGET_CHAT_ID"))
+TARGET_BOX = parse_chat(require_env("TARGET_BOX_ID"))
+TARGET_MOR = parse_chat(require_env("TARGET_MOR_ID"))
 BUTTON_WAIT_SECONDS = float(os.getenv("BUTTON_WAIT_SECONDS", "20"))
 POLL_INTERVAL = 1.5
 
@@ -86,12 +88,9 @@ def extract_url_buttons(message):
     return result
 
 
-def format_caption(raw_text: str):
+def format_caption(raw_text: str, mode: str):
     user_match = re.search(r"TT-ID:\s*(@\w+)", raw_text, re.IGNORECASE)
     user = user_match.group(1) if user_match else "Naməlum"
-
-    box_match = re.search(r"BOX\s*[:\-]?\s*([0-9]+\s*/\s*[0-9]+)", raw_text, re.IGNORECASE)
-    box = box_match.group(1).replace(" ", "") if box_match else "0/0"
 
     ratio_match = re.search(r"RATIO:\s*([0-9.]+x)", raw_text, re.IGNORECASE)
     ratio = ratio_match.group(1) if ratio_match else "0.00x"
@@ -102,10 +101,21 @@ def format_caption(raw_text: str):
     chance_match = re.search(r"ŞANS:\s*(%[0-9]+)", raw_text, re.IGNORECASE)
     chance = chance_match.group(1) if chance_match else "%0"
 
+    if mode == "BOX":
+        box_match = re.search(r"BOX\s*[:\-]?\s*([0-9]+\s*/\s*[0-9]+)", raw_text, re.IGNORECASE)
+        box = box_match.group(1).replace(" ", "") if box_match else "0/0"
+        title = "🎁 TİKTOK CANLI YAYIM MÜKAFATI"
+        box_line = f"📦 Sandıq: {box}"
+    else:
+        box_match = re.search(r"(?:MOR\s*[~\-]?\s*ÇANTA|ÇANTA|SANDIQ|SANDIK)\s*[:\-]?\s*([0-9]+\s*/\s*[0-9]+)", raw_text, re.IGNORECASE)
+        box = box_match.group(1).replace(" ", "") if box_match else "0/0"
+        title = "🟣 TİKTOK CANLI YAYIM MÜKAFATI"
+        box_line = f"🟣 MOR~ÇANTA: {box}"
+
     caption = (
-        f"🎁 TİKTOK CANLI YAYIM MÜKAFATI\n\n"
+        f"{title}\n\n"
         f"👤 İstifadəçi: {user}\n"
-        f"📦 Sandıq: {box}\n"
+        f"{box_line}\n"
         f"📊 Qazanma əmsalı: {ratio}\n"
         f"👁 İzləyici sayı: {watchers}\n"
         f"🎯 Qazanma ehtimalı: {chance}\n\n"
@@ -149,7 +159,7 @@ async def send_with_retry(coro_factory, what: str, attempts: int = 3):
             await asyncio.sleep(3 * attempt)
 
 
-async def send_to_target(message, caption, url):
+async def send_to_target(message, caption, url, target):
     has_media = bool(message.media) and not isinstance(message.media, MessageMediaWebPage)
     reply_markup = None
     if url:
@@ -160,7 +170,7 @@ async def send_to_target(message, caption, url):
             return
         await send_with_retry(
             lambda: bot.send_message(
-                chat_id=TARGET,
+                chat_id=target,
                 text=caption,
                 reply_markup=reply_markup,
                 disable_web_page_preview=True,
@@ -179,7 +189,7 @@ async def send_to_target(message, caption, url):
     if message.photo or mime.startswith("image/"):
         await send_with_retry(
             lambda: bot.send_photo(
-                chat_id=TARGET,
+                chat_id=target,
                 photo=buf,
                 caption=caption,
                 reply_markup=reply_markup,
@@ -189,7 +199,7 @@ async def send_to_target(message, caption, url):
     else:
         await send_with_retry(
             lambda: bot.send_document(
-                chat_id=TARGET,
+                chat_id=target,
                 document=buf,
                 caption=caption,
                 reply_markup=reply_markup,
@@ -209,17 +219,23 @@ async def process(msg_id: int):
             return
 
         raw_text = message.raw_text or ""
+        upper_text = raw_text.upper()
 
-        # YALNIZ BOX olan mesajlar göndərilir
-        if "BOX" not in raw_text.upper():
-            log.info("BOX yoxdur, keçildi (id=%s)", msg_id)
+        if "BOX" in upper_text:
+            mode = "BOX"
+            target = TARGET_BOX
+        elif "MOR" in upper_text and "ÇANTA" in upper_text:
+            mode = "MOR"
+            target = TARGET_MOR
+        else:
+            log.info("Tanınmayan mesaj, keçildi (id=%s)", msg_id)
             mark_seen(msg_id)
             return
 
-        caption = format_caption(raw_text)
-        await send_to_target(message, caption, url)
+        caption = format_caption(raw_text, mode)
+        await send_to_target(message, caption, url, target)
         mark_seen(msg_id)
-        log.info("Göndərildi [BOX]: id=%s, link=%s", msg_id, bool(url))
+        log.info("Göndərildi [%s]: id=%s → %s, link=%s", mode, msg_id, target, bool(url))
     except Exception:
         log.exception("Xəta: id=%s", msg_id)
     finally:
@@ -267,7 +283,7 @@ async def main():
     me = await userbot.get_me()
     log.info("Userbot: %s", me.first_name)
     await userbot.get_dialogs()
-    log.info("Mənbə: %s | Hədəf: %s", SOURCE, TARGET)
+    log.info("BOX → %s | MOR → %s", TARGET_BOX, TARGET_MOR)
     log.info("Userbot işləyir...")
     await userbot.run_until_disconnected()
 
