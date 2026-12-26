@@ -1,9 +1,11 @@
 """
-Userbot (Telethon) mənbədən oxuyur:
-- BOX olan mesajlar → TARGET_BOX_ID kanalına
-- MOR~ÇANTA olan mesajlar → TARGET_MOR_ID kanalına
-- İstənilən yerdə (qrup/şəxsi) "123" yazanda → hər iki kanala test mesajı
-Hər ikisi Bot vasitəsilə düyməli göndərilir.
+OLD X SANDIQ BOT — Userbot + SQLite baza + Admin menyu
+
+- Mənbədən BOX / MOR~ÇANTA mesajlarını oxuyur
+- Hər ikisini hədəf kanallara göndərir
+- Eyni zamanda SQLite bazasına yazır
+- Admin menyusundan bazadakı məlumatları yenidən paylaşa bilir
+- İstənilən yerdə "123" yazanda hər iki kanala test mesajı gedir
 """
 
 import asyncio
@@ -11,16 +13,19 @@ import io
 import logging
 import os
 import re
+import sqlite3
 import sys
 import time
 from collections import OrderedDict
+from datetime import datetime
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 from telethon.tl.types import MessageMediaWebPage
-from telegram import Bot
+from telegram import Bot, Update, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.error import RetryAfter
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
 logging.basicConfig(
     stream=sys.stdout,
@@ -50,6 +55,7 @@ API_ID = int(require_env("API_ID"))
 API_HASH = require_env("API_HASH")
 SESSION_STRING = require_env("SESSION_STRING")
 BOT_TOKEN = require_env("BOT_TOKEN")
+ADMIN_ID = int(require_env("ADMIN_ID"))
 SOURCE = parse_chat(require_env("SOURCE_CHAT_ID"))
 TARGET_BOX = parse_chat(require_env("TARGET_BOX_ID"))
 TARGET_MOR = parse_chat(require_env("TARGET_MOR_ID"))
@@ -58,6 +64,7 @@ POLL_INTERVAL = 1.5
 
 OWNER_TAG = "@Oldx555"
 BUTTON_TEXT = "🔗 CANLI YAYIMA KEÇ"
+DB_PATH = "sandiq.db"
 
 userbot = TelegramClient(
     StringSession(SESSION_STRING),
@@ -81,6 +88,73 @@ def mark_seen(msg_id: int) -> None:
         seen.popitem(last=False)
 
 
+# ---------------------------------------------------------------- SQLite baza
+def db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                username TEXT NOT NULL,
+                box TEXT NOT NULL,
+                ratio TEXT NOT NULL,
+                watchers TEXT NOT NULL,
+                chance TEXT NOT NULL,
+                live_url TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.commit()
+
+
+def save_post(kind, username, box, ratio, watchers, chance, live_url):
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO posts(kind, username, box, ratio, watchers, chance, live_url, created_at)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (
+                kind, username, box, ratio, watchers, chance,
+                live_url or "", datetime.now().isoformat(timespec="seconds")
+            ),
+        )
+        conn.commit()
+
+
+def get_posts(limit=20):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM posts ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
+def get_post(post_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM posts WHERE id=?", (post_id,)
+        ).fetchone()
+
+
+def delete_post(post_id):
+    with db() as conn:
+        conn.execute("DELETE FROM posts WHERE id=?", (post_id,))
+        conn.commit()
+
+
+def post_exists(username, box):
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM posts WHERE username=? AND box=?",
+            (username, box),
+        ).fetchone() is not None
+
+
+# ---------------------------------------------------------------- Köməkçilər
 def extract_url_buttons(message):
     result = []
     for row in message.buttons or []:
@@ -91,7 +165,7 @@ def extract_url_buttons(message):
     return result
 
 
-def format_caption(raw_text: str, mode: str):
+def parse_data(raw_text: str, mode: str):
     user_match = re.search(r"TT-ID:\s*(@\w+)", raw_text, re.IGNORECASE)
     user = user_match.group(1) if user_match else "Naməlum"
 
@@ -107,26 +181,41 @@ def format_caption(raw_text: str, mode: str):
     if mode == "BOX":
         box_match = re.search(r"BOX\s*[:\-]?\s*([0-9]+\s*/\s*[0-9]+)", raw_text, re.IGNORECASE)
         box = box_match.group(1).replace(" ", "") if box_match else "0/0"
-        title = "🎁 TİKTOK CANLI YAYIM MÜKAFATI"
-        box_line = f"📦 Sandıq: {box}"
     else:
-        box_match = re.search(r"(?:MOR\s*[~\-]?\s*ÇANTA|ÇANTA|SANDIQ|SANDIK)\s*[:\-]?\s*([0-9]+\s*/\s*[0-9]+)", raw_text, re.IGNORECASE)
+        box_match = re.search(
+            r"(?:MOR\s*[~\-]?\s*ÇANTA|ÇANTA|SANDIQ|SANDIK)\s*[:\-]?\s*([0-9]+\s*/\s*[0-9]+)",
+            raw_text, re.IGNORECASE
+        )
         box = box_match.group(1).replace(" ", "") if box_match else "0/0"
-        title = "🟣 TİKTOK CANLI YAYIM MÜKAFATI"
-        box_line = f"🟣 MOR~ÇANTA: {box}"
 
-    caption = (
+    return {
+        "username": user,
+        "box": box,
+        "ratio": ratio,
+        "watchers": watchers,
+        "chance": chance,
+    }
+
+
+def format_caption(data: dict, mode: str):
+    if mode == "BOX":
+        title = "🎁 TİKTOK CANLI YAYIM MÜKAFATI"
+        box_line = f"📦 Sandıq: {data['box']}"
+    else:
+        title = "🟣 TİKTOK CANLI YAYIM MÜKAFATI"
+        box_line = f"🟣 MOR~ÇANTA: {data['box']}"
+
+    return (
         f"{title}\n\n"
-        f"👤 İstifadəçi: {user}\n"
+        f"👤 İstifadəçi: {data['username']}\n"
         f"{box_line}\n"
-        f"📊 Qazanma əmsalı: {ratio}\n"
-        f"👁 İzləyici sayı: {watchers}\n"
-        f"🎯 Qazanma ehtimalı: {chance}\n\n"
+        f"📊 Qazanma əmsalı: {data['ratio']}\n"
+        f"👁 İzləyici sayı: {data['watchers']}\n"
+        f"🎯 Qazanma ehtimalı: {data['chance']}\n\n"
         f"━━━━━━━━━━━━━━━━\n\n"
         f"📢 Mükafatdan yararlanmaq üçün canlı yayıma keçid edin.\n\n"
         f"👑 Layihənin qurucusu: {OWNER_TAG}"
     )
-    return caption
 
 
 async def wait_for_buttons(msg_id: int):
@@ -244,10 +333,20 @@ async def process(msg_id: int):
             mark_seen(msg_id)
             return
 
-        caption = format_caption(raw_text, mode)
+        data = parse_data(raw_text, mode)
+        caption = format_caption(data, mode)
+
+        if post_exists(data["username"], data["box"]):
+            log.info("Təkrar post, bazada var: %s %s", data["username"], data["box"])
+            mark_seen(msg_id)
+            return
+
         await send_to_target(message, caption, url, target)
+        save_post(mode, data["username"], data["box"], data["ratio"],
+                  data["watchers"], data["chance"], url)
         mark_seen(msg_id)
-        log.info("Göndərildi [%s]: id=%s → %s, link=%s", mode, msg_id, target, bool(url))
+        log.info("Göndərildi və bazaya yazıldı [%s]: id=%s, %s",
+                 mode, msg_id, data["username"])
     except Exception:
         log.exception("Xəta: id=%s", msg_id)
     finally:
@@ -268,6 +367,7 @@ async def on_edited(event):
     asyncio.create_task(process(event.message.id))
 
 
+# ---------------------------------------------------------------- Test 123
 @userbot.on(events.NewMessage())
 async def on_test_message(event):
     if event.chat_id == SOURCE:
@@ -277,10 +377,14 @@ async def on_test_message(event):
         return
     log.info("Test mesajı: 123 → hər iki kanala göndərilir")
     for mode, target in (("BOX", TARGET_BOX), ("MOR", TARGET_MOR)):
-        caption = format_caption(
-            f"TT-ID: @test\nBOX: 10/10\nRATIO: 1.00x\nİZLEYİCİ: 5\nŞANS: %100",
-            mode
-        )
+        data = {
+            "username": "@test",
+            "box": "10/10",
+            "ratio": "1.00x",
+            "watchers": "5",
+            "chance": "%100",
+        }
+        caption = format_caption(data, mode)
         await send_with_retry(
             lambda t=target, c=caption: bot.send_message(
                 chat_id=t,
@@ -296,6 +400,75 @@ async def on_test_message(event):
         pass
 
 
+# ---------------------------------------------------------------- Admin Bot
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Bu bot yalnız administrator üçündür.")
+        return
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📚 Bazadan paylaş", callback_data="db_list_0")],
+    ])
+    await update.message.reply_text("OLD X SANDIQ BOT — Admin panel", reply_markup=kb)
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if query.from_user.id != ADMIN_ID:
+        return
+
+    data = query.data
+    if data.startswith("db_list_"):
+        posts = get_posts(20)
+        if not posts:
+            await query.edit_message_text("Baza boşdur.")
+            return
+        kb = []
+        for p in posts:
+            kb.append([InlineKeyboardButton(
+                f"#{p['id']} [{p['kind']}] {p['username']} {p['box']}",
+                callback_data=f"db_view_{p['id']}"
+            )])
+        await query.edit_message_text("Bazadakı paylaşımlar:", reply_markup=InlineKeyboardMarkup(kb))
+
+    elif data.startswith("db_view_"):
+        post_id = int(data.split("_")[-1])
+        p = get_post(post_id)
+        if not p:
+            await query.edit_message_text("Post tapılmadı.")
+            return
+        caption = format_caption(dict(p), p["kind"])
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📤 Yenidən paylaş", callback_data=f"db_republish_{post_id}")],
+            [InlineKeyboardButton("🗑️ Sil", callback_data=f"db_delete_{post_id}")],
+            [InlineKeyboardButton("⬅️ Geri", callback_data="db_list_0")],
+        ])
+        await query.edit_message_text(caption, reply_markup=kb, disable_web_page_preview=True)
+
+    elif data.startswith("db_republish_"):
+        post_id = int(data.split("_")[-1])
+        p = get_post(post_id)
+        if not p:
+            return
+        caption = format_caption(dict(p), p["kind"])
+        target = TARGET_BOX if p["kind"] == "BOX" else TARGET_MOR
+        url = p["live_url"] or ""
+        markup = {"inline_keyboard": [[{"text": BUTTON_TEXT, "url": url}]]} if url else None
+        await bot.send_message(
+            chat_id=target,
+            text=caption,
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+        await query.edit_message_text(f"✅ Yenidən paylaşıldı: #{post_id}")
+
+    elif data.startswith("db_delete_"):
+        post_id = int(data.split("_")[-1])
+        delete_post(post_id)
+        await query.edit_message_text(f"🗑️ Silindi: #{post_id}")
+
+
+# ---------------------------------------------------------------- Health server
 async def handle_http(reader, writer):
     try:
         await reader.read(1024)
@@ -317,9 +490,23 @@ async def start_health_server():
     log.info("Health server port=%s", port)
 
 
+# ---------------------------------------------------------------- Main
 async def main():
     global START_TIME
+    init_db()
+
     await start_health_server()
+
+    # Admin bot
+    tg_app = Application.builder().token(BOT_TOKEN).build()
+    tg_app.add_handler(CommandHandler("start", cmd_start))
+    tg_app.add_handler(CallbackQueryHandler(on_callback))
+    await tg_app.initialize()
+    await tg_app.start()
+    await tg_app.updater.start_polling()
+    log.info("Admin bot polling başladı")
+
+    # Userbot
     await userbot.start()
     START_TIME = time.time()
     me = await userbot.get_me()
