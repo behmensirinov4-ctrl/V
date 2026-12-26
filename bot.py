@@ -2,6 +2,7 @@
 Userbot (Telethon) mənbədən oxuyur:
 - BOX olan mesajlar → TARGET_BOX_ID kanalına
 - MOR~ÇANTA olan mesajlar → TARGET_MOR_ID kanalına
+- Userbot-un şəxsi hesabına "123" yazanda → hər iki kanala test mesajı
 Hər ikisi Bot vasitəsilə düyməli göndərilir.
 """
 
@@ -11,6 +12,7 @@ import logging
 import os
 import re
 import sys
+import time
 from collections import OrderedDict
 
 from telethon import TelegramClient, events
@@ -70,6 +72,7 @@ bot = Bot(token=BOT_TOKEN)
 MAX_SEEN = 5000
 seen: "OrderedDict[int, bool]" = OrderedDict()
 in_progress: set = set()
+START_TIME = time.time()
 
 
 def mark_seen(msg_id: int) -> None:
@@ -213,9 +216,19 @@ async def process(msg_id: int):
         return
     in_progress.add(msg_id)
     try:
-        message, url = await wait_for_buttons(msg_id)
+        message = await userbot.get_messages(SOURCE, ids=msg_id)
         if message is None:
             log.warning("Mesaj tapılmadı: id=%s", msg_id)
+            return
+
+        # Köhnə mesajları filtrlə
+        if message.date.timestamp() < START_TIME - 5:
+            log.info("Köhnə mesaj, keçildi (id=%s)", msg_id)
+            mark_seen(msg_id)
+            return
+
+        message, url = await wait_for_buttons(msg_id)
+        if message is None:
             return
 
         raw_text = message.raw_text or ""
@@ -256,6 +269,29 @@ async def on_edited(event):
     asyncio.create_task(process(event.message.id))
 
 
+# Userbot-un özünə "123" yazanda hər iki kanala test mesajı
+@userbot.on(events.NewMessage(func=lambda e: e.is_private))
+async def on_private_message(event):
+    text = (event.message.text or "").strip()
+    if text == "123":
+        log.info("Test mesajı: 123 → hər iki kanala göndərilir")
+        for mode, target in (("BOX", TARGET_BOX), ("MOR", TARGET_MOR)):
+            caption = format_caption(
+                f"TT-ID: @test\nBOX: 10/10\nRATIO: 1.00x\nİZLEYİCİ: 5\nŞANS: %100",
+                mode
+            )
+            await send_with_retry(
+                lambda t=target, c=caption: bot.send_message(
+                    chat_id=t,
+                    text=c,
+                    reply_markup={"inline_keyboard": [[{"text": BUTTON_TEXT, "url": "https://t.me/" + OWNER_TAG.lstrip('@')}]]},
+                    disable_web_page_preview=True,
+                ),
+                "test.send_message",
+            )
+        await event.reply("✅ Test mesajı hər iki kanala göndərildi")
+
+
 async def handle_http(reader, writer):
     try:
         await reader.read(1024)
@@ -278,8 +314,10 @@ async def start_health_server():
 
 
 async def main():
+    global START_TIME
     await start_health_server()
     await userbot.start()
+    START_TIME = time.time()
     me = await userbot.get_me()
     log.info("Userbot: %s", me.first_name)
     await userbot.get_dialogs()
