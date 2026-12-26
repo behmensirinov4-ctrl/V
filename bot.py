@@ -1,94 +1,59 @@
-
 import os
 import asyncio
 import logging
 
-from telethon import TelegramClient, events, Button
+from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
-# =========================
-# ENVIRONMENT AYARLARI
-# =========================
-
+# AYARLAR
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION_STRING = os.environ["SESSION_STRING"]
-BOT_TOKEN = os.environ["BOT_TOKEN"]
 
 SOURCE = int(os.environ["SOURCE_CHAT_ID"])
 TARGET = int(os.environ["TARGET_CHAT_ID"])
 
-# =========================
 # LOG SİSTEMİ
-# =========================
-
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format="%(asctime)s | %(message)s"
 )
 
-logger = logging.getLogger("TikTokRelay")
+logger = logging.getLogger("USERBOT")
 
-# =========================
-# TELEGRAM BAĞLANTILARI
-# =========================
-
-userbot = TelegramClient(
+client = TelegramClient(
     StringSession(SESSION_STRING),
     API_ID,
     API_HASH
 )
 
-bot = TelegramClient(
-    StringSession(),
-    API_ID,
-    API_HASH
-)
-
-# =========================
-# GÖNDƏRİLMİŞ MESAJLAR
-# =========================
-
 processed = set()
 
-# =========================
-# DÜYMƏNİ TAP
-# =========================
 
-def get_buttons(message):
-    buttons = []
+# YAYIM LİNKİNİ TAP
+def get_live_url(message):
 
     if not message.reply_markup:
         return None
 
     for row in message.reply_markup.rows:
-        new_row = []
-
         for button in row.buttons:
 
             text = getattr(button, "text", "")
             url = getattr(button, "url", None)
 
-            if url:
-                new_row.append(
-                    Button.url(text, url)
-                )
+            if url and (
+                "Yayına" in text
+                or "Yayina" in text
+                or "Git" in text
+            ):
+                return url
 
-                logger.info(
-                    f"Düymə tapıldı: {text}"
-                )
-
-        if new_row:
-            buttons.append(new_row)
-
-    return buttons if buttons else None
+    return None
 
 
-# =========================
-# YENİ MESAJ
-# =========================
-
-@userbot.on(events.NewMessage(chats=SOURCE))
+# YENİ MESAJLARI İZLƏ
+@client.on(events.NewMessage(chats=SOURCE))
 async def handler(event):
 
     message_id = event.message.id
@@ -97,19 +62,17 @@ async def handler(event):
         return
 
     try:
-        logger.info(
-            f"Yeni mesaj tapıldı: {message_id}"
-        )
+        logger.info("Yeni mesaj tapıldı")
 
         message = None
-        buttons = None
+        live_url = None
 
-        # Düymənin əlavə olunmasını gözlə
+        # Düymənin əlavə edilməsini gözlə
         for attempt in range(10):
 
             await asyncio.sleep(2)
 
-            message = await userbot.get_messages(
+            message = await client.get_messages(
                 SOURCE,
                 ids=message_id
             )
@@ -117,75 +80,64 @@ async def handler(event):
             if not message:
                 return
 
-            buttons = get_buttons(message)
+            live_url = get_live_url(message)
 
-            if buttons:
+            if live_url:
                 break
 
             logger.info(
-                f"Düymə gözlənilir: {attempt + 1}/10"
+                f"Yayım linki gözlənilir: {attempt + 1}/10"
             )
 
         if not message or not message.raw_text:
             return
 
-        if not buttons:
+        if not live_url:
             logger.warning(
-                "URL düyməsi tapılmadı, mesaj göndərilmədi."
+                "Yayım linki tapılmadı"
             )
             return
 
-        # Orijinal mətni və düyməni yeni mesajda göndər
-        # Yönləndirmə məlumatı görünmür
-        await bot.send_message(
-            entity=TARGET,
-            message=message.raw_text,
+        # Yeni mesaj hazırla
+        new_text = (
+            f"{message.raw_text}\n\n"
+            f"🔗 Yayına Git: {live_url}"
+        )
+
+        # Şəxsi hesab ilə göndər
+        # Mənbə kanalın adı görünməyəcək
+        await client.send_message(
+            TARGET,
+            new_text,
             formatting_entities=message.entities,
-            buttons=buttons,
             link_preview=False
         )
 
         processed.add(message_id)
 
-        logger.info(
-            f"Mesaj göndərildi: {message_id} | "
-            "Yayına Git düyməsi aktivdir"
-        )
+        logger.info("Mesaj uğurla göndərildi")
 
     except Exception as error:
-        logger.error(
-            f"Xəta: {error}"
-        )
+        logger.error(f"Xəta: {error}")
 
 
-# =========================
 # PROQRAMI BAŞLAT
-# =========================
-
 async def main():
 
-    await userbot.start()
+    await client.start()
 
-    await bot.start(
-        bot_token=BOT_TOKEN
-    )
-
-    user = await userbot.get_me()
-    bot_info = await bot.get_me()
+    me = await client.get_me()
 
     logger.info("========================")
-    logger.info("SİSTEM AKTİVDİR")
-    logger.info(f"Userbot: {user.first_name}")
-    logger.info(f"Bot: @{bot_info.username}")
-    logger.info(f"Mənbə ID: {SOURCE}")
-    logger.info(f"Hədəf ID: {TARGET}")
+    logger.info("USERBOT AKTİVDİR")
+    logger.info(f"Hesab: {me.first_name}")
+    logger.info(f"İstifadəçi: @{me.username}")
+    logger.info(f"Mənbə: {SOURCE}")
+    logger.info(f"Hədəf: {TARGET}")
     logger.info("========================")
 
-    await userbot.run_until_disconnected()
+    await client.run_until_disconnected()
 
 
 if __name__ == "__main__":
-
-    userbot.loop.run_until_complete(
-        main()
-    )
+    client.loop.run_until_complete(main())
