@@ -1,10 +1,6 @@
 """
-Telegram userbot: kanaldan kanala mesaj kopyalayıcı (Telethon).
-
-- Yalnız tərkibində "BOX" sözü olan mesajları ötürür.
-- Mətni gözəl formatda yenidən qurur.
-- Başqa botun reklamını silir, öz adını yazır.
-- Düymə linkini toxunula bilən link kimi əlavə edir.
+Userbot (Telethon) mənbədən oxuyur, yalnız BOX olan mesajları
+formatlayıb Bot (python-telegram-bot) vasitəsilə düyməli göndərir.
 """
 
 import asyncio
@@ -19,9 +15,10 @@ from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.helpers import add_surrogate
 from telethon.sessions import StringSession
-from telethon.tl.types import MessageEntityTextUrl, MessageMediaWebPage
+from telethon.tl.types import MessageMediaWebPage
+from telegram import Bot
+from telegram.error import RetryAfter
 
-# ---------------------------------------------------------------- Log
 logging.basicConfig(
     stream=sys.stdout,
     level=logging.INFO,
@@ -30,11 +27,10 @@ logging.basicConfig(
 log = logging.getLogger("userbot")
 
 
-# ---------------------------------------------------------------- Ayarlar
 def require_env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
-        log.error("Environment dəyişəni boşdur və ya yoxdur: %s", name)
+        log.error("Environment dəyişəni yoxdur: %s", name)
         sys.exit(1)
     return value
 
@@ -50,6 +46,7 @@ def parse_chat(value: str):
 API_ID = int(require_env("API_ID"))
 API_HASH = require_env("API_HASH")
 SESSION_STRING = require_env("SESSION_STRING")
+BOT_TOKEN = require_env("BOT_TOKEN")
 SOURCE = parse_chat(require_env("SOURCE_CHAT_ID"))
 TARGET = parse_chat(require_env("TARGET_CHAT_ID"))
 BUTTON_WAIT_SECONDS = float(os.getenv("BUTTON_WAIT_SECONDS", "20"))
@@ -58,22 +55,16 @@ POLL_INTERVAL = 1.5
 OWNER_TAG = "@Oldx555"
 BUTTON_TEXT = "🔗 CANLI YAYIMA KEÇ"
 
-try:
-    _session = StringSession(SESSION_STRING)
-except Exception:
-    log.error("SESSION_STRING yanlışdır.")
-    sys.exit(1)
-
-client = TelegramClient(
-    _session,
+userbot = TelegramClient(
+    StringSession(SESSION_STRING),
     API_ID,
     API_HASH,
     connection_retries=None,
     retry_delay=5,
     auto_reconnect=True,
 )
+bot = Bot(token=BOT_TOKEN)
 
-# ---------------------------------------------------------------- Dublikat qorunması
 MAX_SEEN = 5000
 seen: "OrderedDict[int, bool]" = OrderedDict()
 in_progress: set = set()
@@ -85,7 +76,6 @@ def mark_seen(msg_id: int) -> None:
         seen.popitem(last=False)
 
 
-# ---------------------------------------------------------------- Köməkçi funksiyalar
 def extract_url_buttons(message):
     result = []
     for row in message.buttons or []:
@@ -96,7 +86,7 @@ def extract_url_buttons(message):
     return result
 
 
-def format_caption(raw_text: str, url: str = None):
+def format_caption(raw_text: str):
     user_match = re.search(r"TT-ID:\s*(@\w+)", raw_text, re.IGNORECASE)
     user = user_match.group(1) if user_match else "Naməlum"
 
@@ -123,16 +113,7 @@ def format_caption(raw_text: str, url: str = None):
         f"📢 Mükafatdan yararlanmaq üçün canlı yayıma keçid edin.\n\n"
         f"👑 Layihənin qurucusu: {OWNER_TAG}"
     )
-
-    entities = []
-    if url:
-        prefix = caption + "\n\n"
-        offset = len(add_surrogate(prefix))
-        length = len(add_surrogate(BUTTON_TEXT))
-        caption = prefix + BUTTON_TEXT
-        entities.append(MessageEntityTextUrl(offset=offset, length=length, url=url))
-
-    return caption, entities
+    return caption
 
 
 async def wait_for_buttons(msg_id: int):
@@ -140,7 +121,7 @@ async def wait_for_buttons(msg_id: int):
     deadline = loop.time() + BUTTON_WAIT_SECONDS
     message = None
     while True:
-        message = await client.get_messages(SOURCE, ids=msg_id)
+        message = await userbot.get_messages(SOURCE, ids=msg_id)
         if message is None:
             return None, None
         urls = extract_url_buttons(message)
@@ -156,8 +137,11 @@ async def send_with_retry(coro_factory, what: str, attempts: int = 3):
         try:
             return await coro_factory()
         except FloodWaitError as e:
-            log.warning("%s: FloodWait, %s saniyə gözlənilir", what, e.seconds)
+            log.warning("%s: FloodWait (Telethon), %s saniyə", what, e.seconds)
             await asyncio.sleep(e.seconds + 1)
+        except RetryAfter as e:
+            log.warning("%s: RetryAfter (Bot), %s saniyə", what, e.retry_after)
+            await asyncio.sleep(int(e.retry_after) + 1)
         except Exception:
             log.exception("%s: xəta (cəhd %s/%s)", what, attempt, attempts)
             if attempt == attempts:
@@ -165,55 +149,52 @@ async def send_with_retry(coro_factory, what: str, attempts: int = 3):
             await asyncio.sleep(3 * attempt)
 
 
-async def copy_message(message, text, entities):
+async def send_to_target(message, caption, url):
     has_media = bool(message.media) and not isinstance(message.media, MessageMediaWebPage)
+    reply_markup = None
+    if url:
+        reply_markup = {"inline_keyboard": [[{"text": BUTTON_TEXT, "url": url}]]}
 
     if not has_media:
-        if not text.strip():
-            log.info("Boş mesaj, keçildi (id=%s)", message.id)
+        if not caption.strip():
             return
         await send_with_retry(
-            lambda: client.send_message(
-                TARGET,
-                text,
-                formatting_entities=entities,
-                link_preview=False,
+            lambda: bot.send_message(
+                chat_id=TARGET,
+                text=caption,
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
             ),
-            "send_message",
+            "bot.send_message",
         )
         return
 
-    caption_limit = 4096 if getattr(client, "_premium", False) else 1024
-    fits = len(add_surrogate(text)) <= caption_limit
+    data = await userbot.download_media(message, file=bytes)
+    if not data:
+        return
+    buf = io.BytesIO(data)
+    buf.name = getattr(message.file, "name", None) or "file"
+    mime = getattr(message.file, "mime_type", "") or ""
 
-    async def send_media():
-        try:
-            return await client.send_file(
-                TARGET,
-                message.media,
-                caption=text if fits else "",
-                formatting_entities=entities if fits else None,
-            )
-        except Exception:
-            log.warning("Birbaşa media göndərilmədi, yükləyib yenidən göndərilir (id=%s)", message.id)
-            data = await client.download_media(message, file=bytes)
-            buf = io.BytesIO(data)
-            buf.name = getattr(message.file, "name", None) or "file"
-            return await client.send_file(
-                TARGET,
-                buf,
-                caption=text if fits else "",
-                formatting_entities=entities if fits else None,
-            )
-
-    await send_with_retry(send_media, "send_file")
-
-    if not fits and text.strip():
+    if message.photo or mime.startswith("image/"):
         await send_with_retry(
-            lambda: client.send_message(
-                TARGET, text, formatting_entities=entities, link_preview=False
+            lambda: bot.send_photo(
+                chat_id=TARGET,
+                photo=buf,
+                caption=caption,
+                reply_markup=reply_markup,
             ),
-            "send_message (uzun başlıq)",
+            "bot.send_photo",
+        )
+    else:
+        await send_with_retry(
+            lambda: bot.send_document(
+                chat_id=TARGET,
+                document=buf,
+                caption=caption,
+                reply_markup=reply_markup,
+            ),
+            "bot.send_document",
         )
 
 
@@ -224,45 +205,41 @@ async def process(msg_id: int):
     try:
         message, url = await wait_for_buttons(msg_id)
         if message is None:
-            log.warning("Mesaj tapılmadı (silinib?): id=%s", msg_id)
+            log.warning("Mesaj tapılmadı: id=%s", msg_id)
             return
 
         raw_text = message.raw_text or ""
 
-        # YALNIZ "BOX" sözü olan mesajlar ötürülür
+        # YALNIZ BOX olan mesajlar göndərilir
         if "BOX" not in raw_text.upper():
             log.info("BOX yoxdur, keçildi (id=%s)", msg_id)
             mark_seen(msg_id)
             return
 
-        caption, entities = format_caption(raw_text, url)
-        await copy_message(message, caption, entities)
+        caption = format_caption(raw_text)
+        await send_to_target(message, caption, url)
         mark_seen(msg_id)
-        log.info("Göndərildi: source_msg_id=%s, link=%s", msg_id, bool(url))
+        log.info("Göndərildi [BOX]: id=%s, link=%s", msg_id, bool(url))
     except Exception:
-        log.exception("Mesaj işlənərkən xəta (id=%s)", msg_id)
+        log.exception("Xəta: id=%s", msg_id)
     finally:
         in_progress.discard(msg_id)
 
 
-# ---------------------------------------------------------------- Hadisələr
-@client.on(events.NewMessage(chats=SOURCE))
+@userbot.on(events.NewMessage(chats=SOURCE))
 async def on_new_message(event):
-    msg_id = event.message.id
-    log.info("Yeni mesaj gəldi: id=%s", msg_id)
-    asyncio.create_task(process(msg_id))
+    log.info("Yeni mesaj: id=%s", event.message.id)
+    asyncio.create_task(process(event.message.id))
 
 
-@client.on(events.MessageEdited(chats=SOURCE))
+@userbot.on(events.MessageEdited(chats=SOURCE))
 async def on_edited(event):
-    msg_id = event.message.id
-    if msg_id in seen or msg_id in in_progress:
+    if event.message.id in seen or event.message.id in in_progress:
         return
-    log.info("Redaktə olunmuş mesaj, işlənir: id=%s", msg_id)
-    asyncio.create_task(process(msg_id))
+    log.info("Redaktə: id=%s", event.message.id)
+    asyncio.create_task(process(event.message.id))
 
 
-# ---------------------------------------------------------------- Render üçün sağlamlıq serveri
 async def handle_http(reader, writer):
     try:
         await reader.read(1024)
@@ -280,28 +257,19 @@ async def handle_http(reader, writer):
 
 async def start_health_server():
     port = int(os.getenv("PORT", "10000"))
-    server = await asyncio.start_server(handle_http, "0.0.0.0", port)
-    log.info("Sağlamlıq serveri işə düşdü, port=%s", port)
-    return server
+    await asyncio.start_server(handle_http, "0.0.0.0", port)
+    log.info("Health server port=%s", port)
 
 
-# ---------------------------------------------------------------- Başlatma
 async def main():
     await start_health_server()
-    await client.start()
-    me = await client.get_me()
-    log.info("Hesaba daxil olundu: %s (id=%s)", me.first_name, me.id)
-    client._premium = bool(getattr(me, "premium", False))
-    await client.get_dialogs()
-    try:
-        src = await client.get_entity(SOURCE)
-        dst = await client.get_entity(TARGET)
-        log.info("Mənbə: %s | Hədəf: %s", getattr(src, "title", SOURCE), getattr(dst, "title", TARGET))
-    except Exception:
-        log.exception("Kanal tapılmadı.")
-        sys.exit(1)
-    log.info("Userbot işləyir, mesajlar gözlənilir...")
-    await client.run_until_disconnected()
+    await userbot.start()
+    me = await userbot.get_me()
+    log.info("Userbot: %s", me.first_name)
+    await userbot.get_dialogs()
+    log.info("Mənbə: %s | Hədəf: %s", SOURCE, TARGET)
+    log.info("Userbot işləyir...")
+    await userbot.run_until_disconnected()
 
 
 if __name__ == "__main__":
@@ -310,5 +278,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except Exception:
-        log.exception("Proqram xəta ilə dayandı")
+        log.exception("Proqram dayandı")
         sys.exit(1)
