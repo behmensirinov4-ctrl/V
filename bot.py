@@ -1,10 +1,6 @@
 """
 OLD X SANDIQ BOT — Referal Sistemi + Test Rejimi + Userbot
 ==========================================================
-- 5 referal → qrup aktivləşir
-- Test rejimi: ilk 5 dəqiqə referalsız işləyir
-- Mənbədən BOX/MOR oxuyur, aktiv qruplara göndərir
-- SQLite bazası: qruplar, referallar, paylaşımlar
 """
 
 import asyncio
@@ -20,10 +16,12 @@ import time
 import urllib.error
 import urllib.request
 
-from telethon import Button, TelegramClient, events
+from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telegram import Bot, InlineKeyboardMarkup, InlineKeyboardButton, Update
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler, ChatMemberHandler, ContextTypes
+)
 
 # ---------------------------------------------------------------- Log
 logging.basicConfig(
@@ -57,12 +55,15 @@ SESSION_STRING = require_env("SESSION_STRING")
 BOT_TOKEN = require_env("BOT_TOKEN")
 SOURCE = parse_chat(require_env("SOURCE_CHAT_ID"))
 ADMIN_ID = int(require_env("ADMIN_ID"))
-BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip()
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 DEFAULT_REF_LIMIT = int(os.getenv("DEFAULT_REF_LIMIT", "5"))
 TEST_MINUTES = int(os.getenv("TEST_MINUTES", "5"))
 START_TIME = time.time()
 
-userbot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, connection_retries=None, retry_delay=5, auto_reconnect=True)
+userbot = TelegramClient(
+    StringSession(SESSION_STRING), API_ID, API_HASH,
+    connection_retries=None, retry_delay=5, auto_reconnect=True
+)
 bot = Bot(token=BOT_TOKEN)
 
 # ---------------------------------------------------------------- SQLite
@@ -98,26 +99,15 @@ def init_db():
             )
         """)
         _db.execute("""
-            CREATE TABLE IF NOT EXISTS posts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kind TEXT NOT NULL,
-                username TEXT NOT NULL,
-                value TEXT NOT NULL,
-                ratio TEXT,
-                viewers TEXT,
-                chance TEXT,
-                url TEXT,
-                created_at TEXT DEFAULT (datetime('now')),
-                UNIQUE(kind, username, value)
-            )
-        """)
-        _db.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
             )
         """)
-        _db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('ref_limit', ?)", (str(DEFAULT_REF_LIMIT),))
+        _db.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES('ref_limit', ?)",
+            (str(DEFAULT_REF_LIMIT),)
+        )
         _db.commit()
 
 
@@ -127,17 +117,21 @@ def get_setting(key: str) -> str:
         return row["value"] if row else ""
 
 
-def get_group(chat_id: str):
+def get_group(chat_id) -> sqlite3.Row:
     with _db_lock:
-        return _db.execute("SELECT * FROM groups WHERE chat_id=?", (str(chat_id),)).fetchone()
+        return _db.execute(
+            "SELECT * FROM groups WHERE chat_id=?", (str(chat_id),)
+        ).fetchone()
 
 
-def get_group_by_code(code: str):
+def get_group_by_code(code: str) -> sqlite3.Row:
     with _db_lock:
-        return _db.execute("SELECT * FROM groups WHERE ref_code=?", (code,)).fetchone()
+        return _db.execute(
+            "SELECT * FROM groups WHERE ref_code=?", (code,)
+        ).fetchone()
 
 
-def create_group(chat_id: str, title: str, owner_id: int):
+def create_group(chat_id, title: str, owner_id: int) -> sqlite3.Row:
     code = f"ref_{chat_id}_{owner_id}"
     with _db_lock:
         _db.execute(
@@ -148,7 +142,7 @@ def create_group(chat_id: str, title: str, owner_id: int):
     return get_group(chat_id)
 
 
-def activate_group(chat_id: str):
+def activate_group(chat_id):
     with _db_lock:
         _db.execute("UPDATE groups SET activated=1 WHERE chat_id=?", (str(chat_id),))
         _db.commit()
@@ -164,7 +158,7 @@ def add_referral(ref_code: str, user_id: int) -> bool:
         return cur.rowcount > 0
 
 
-def count_confirmed_referrals(ref_code: str) -> int:
+def count_referrals(ref_code: str) -> int:
     with _db_lock:
         row = _db.execute(
             "SELECT COUNT(*) as cnt FROM referrals WHERE ref_code=?",
@@ -232,7 +226,11 @@ def extract_url(message):
 
 def build_post_text(data: dict, kind: str) -> str:
     e = lambda v: html.escape(str(v))
-    value_line = f"📦 Sandıq: <b>{e(data['value'])}</b>" if kind == "box" else f"🟣 Mor çanta: <b>{e(data['value'])}</b>"
+    value_line = (
+        f"📦 Sandıq: <b>{e(data['value'])}</b>"
+        if kind == "box"
+        else f"🟣 Mor çanta: <b>{e(data['value'])}</b>"
+    )
     return (
         "🎁 <b>TİKTOK CANLI YAYIM MÜKAFATI</b>\n\n"
         f"👤 İstifadəçi: @{e(data['username'])}\n"
@@ -242,7 +240,7 @@ def build_post_text(data: dict, kind: str) -> str:
         f"🎯 Qazanma ehtimalı: %{e(data['chance'])}\n\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "📢 Mükafatdan yararlanmaq üçün canlı yayıma keçid edin.\n\n"
-        f"👑 Layihənin qurucusu: @Oldx555"
+        "👑 Layihənin qurucusu: @Oldx555"
     )
 
 
@@ -282,7 +280,7 @@ async def send_post(chat_id, text: str, url: str):
     })
 
 
-# ---------------------------------------------------------------- Userbot: mənbədən oxu
+# ---------------------------------------------------------------- Userbot
 in_progress = set()
 
 
@@ -298,10 +296,7 @@ async def process_source_message(msg_id: int):
         if not data:
             return
         url = extract_url(message) or f"https://www.tiktok.com/@{data['username']}/live"
-        data["url"] = url
-        data["source_msg_id"] = msg_id
 
-        # Hansı qruplara göndəriləcək?
         if is_referral_required():
             groups = get_active_groups()
             log.info("Referal rejimi: %s aktiv qrup", len(groups))
@@ -344,21 +339,27 @@ async def on_source_edit(event):
     asyncio.create_task(process_source_message(event.message.id))
 
 
-# ---------------------------------------------------------------- Bot: qrup əlavə edilməsi
+# ---------------------------------------------------------------- Qrup əlavə edilməsi
 async def handle_new_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Bot qrupa əlavə ediləndə."""
     chat = update.effective_chat
     if chat.type not in ("group", "supergroup"):
         return
-    g = get_group(chat.id)
-    if not g:
-        g = create_group(chat.id, chat.title or "", update.effective_user.id)
-        log.info("Yeni qrup qeydiyyat: %s (%s)", chat.title, chat.id)
-        await send_welcome(chat.id)
+    member = update.my_chat_member
+    if not member or member.new_chat_member.status not in ("member", "administrator"):
+        return
+
+    existing = get_group(chat.id)
+    if existing:
+        log.info("Qrup artıq qeydiyyatdadır: %s (%s)", chat.title, chat.id)
+        return
+
+    g = create_group(chat.id, chat.title or "", update.effective_user.id if update.effective_user else 0)
+    log.info("Yeni qrup qeydiyyat: %s (%s)", chat.title, chat.id)
+    await send_welcome(chat.id, g)
 
 
-async def send_welcome(chat_id: str):
-    limit = get_setting("ref_limit") or "5"
+async def send_welcome(chat_id, g):
+    limit = int(get_setting("ref_limit") or "5")
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("🔗 Referal linkimi əldə et", callback_data=f"ref_link:{chat_id}")],
         [InlineKeyboardButton("📊 Referal vəziyyətim", callback_data=f"ref_status:{chat_id}")],
@@ -379,16 +380,17 @@ async def send_welcome(chat_id: str):
         log.error("Welcome xətası: %s", e)
 
 
-# ---------------------------------------------------------------- Bot: /start
+# ---------------------------------------------------------------- /start
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
     user_id = update.effective_user.id
+    args = context.args
+
     if args and args[0].startswith("ref_"):
         ref_code = args[0]
         g = get_group_by_code(ref_code)
         if g and g["owner_id"] != user_id:
             if add_referral(ref_code, user_id):
-                count = count_confirmed_referrals(ref_code)
+                count = count_referrals(ref_code)
                 limit = int(get_setting("ref_limit") or "5")
                 log.info("Referal: %s → %s (%s/%s)", user_id, ref_code, count, limit)
                 try:
@@ -407,18 +409,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                     except Exception:
                         pass
-    if update.effective_chat.type == "private":
-        await update.message.reply_text(
-            "🤖 OLD X SANDIQ BOT\n\n"
-            "Botu qrupunuza əlavə edin və 5 referal gətirin — qrupunuz aktivləşsin!"
-        )
+
+    await update.message.reply_text(
+        "🤖 OLD X SANDIQ BOT\n\n"
+        "Botu qrupunuza əlavə edin və 5 referal gətirin — qrupunuz aktivləşsin!"
+    )
 
 
-# ---------------------------------------------------------------- Bot: callbacks
+# ---------------------------------------------------------------- Callbacks
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
+
     if data.startswith("ref_link:"):
         chat_id = data.split(":", 1)[1]
         g = get_group(chat_id)
@@ -430,13 +433,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🔗 Sizin xüsusi referal linkiniz:\n\n{link}\n\n"
             "Bu linki dostlarınızla paylaşın."
         )
+
     elif data.startswith("ref_status:"):
         chat_id = data.split(":", 1)[1]
         g = get_group(chat_id)
         if not g:
             await query.edit_message_text("Qrup tapılmadı.")
             return
-        count = count_confirmed_referrals(g["ref_code"])
+        count = count_referrals(g["ref_code"])
         limit = int(get_setting("ref_limit") or "5")
         await query.edit_message_text(
             f"📊 Referal vəziyyəti\n\n"
@@ -481,20 +485,20 @@ async def main():
     init_db()
     await start_health_server()
 
-    # Telegram Bot
     tg_app = Application.builder().token(BOT_TOKEN).build()
     tg_app.add_handler(CommandHandler("start", cmd_start))
     tg_app.add_handler(CallbackQueryHandler(on_callback))
+    tg_app.add_handler(
+        ChatMemberHandler(handle_new_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
+    )
     await tg_app.initialize()
     await tg_app.start()
     await tg_app.updater.start_polling()
     log.info("Bot polling başladı")
 
-    # Userbot
     await userbot.start()
     log.info("Userbot işləyir")
 
-    # Test rejimi watcher
     asyncio.create_task(test_mode_watcher())
 
     log.info("TEST rejimi: %s dəqiqə referalsız işləyəcək", TEST_MINUTES)
