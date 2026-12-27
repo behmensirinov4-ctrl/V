@@ -1,33 +1,42 @@
 """
-OLD X SANDIQ BOT — Referal + Promokod + Müddətli Aktivləşdirmə + Admin panel
+OLD X SANDIQ BOT — Referal + Promokod + Müddətli Aktivləşdirmə (rəsmi versiya)
+=============================================================================
+1 referal = promokod (müddəti admin təyin edir: dəqiqə və ya saat)
+Şəxsi promokod yalnız sahibinə aiddir, ümumi (admin) promokod hər kəs üçündür
+Promokodlar birləşdirilə bilər
+Müddət bitəndə qrup deaktiv olur
+Rəsmi kanal: https://t.me/oldxresmi
 """
+
 import asyncio
 import html
 import json
 import logging
 import os
+import random
 import re
-import secrets
 import sqlite3
 import string
 import sys
 import threading
 import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telegram import InlineKeyboardMarkup as Kb, InlineKeyboardButton as Btn, Update
-from telegram.error import BadRequest
+from telegram import Bot, InlineKeyboardMarkup, InlineKeyboardButton, Update
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, ChatMemberHandler,
     ContextTypes, MessageHandler, filters,
 )
 
-logging.basicConfig(stream=sys.stdout, level=logging.INFO,
-                    format="%(asctime)s | %(levelname)s | %(message)s")
+# ---------------------------------------------------------------- Log
+logging.basicConfig(
+    stream=sys.stdout,
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("sandiq")
 
@@ -42,6 +51,7 @@ def require_env(name: str) -> str:
 
 
 def parse_chat(value: str):
+    value = value.strip()
     try:
         return int(value)
     except ValueError:
@@ -56,133 +66,328 @@ SOURCE = parse_chat(require_env("SOURCE_CHAT_ID"))
 ADMIN_ID = int(require_env("ADMIN_ID"))
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 FOUNDER_TAG = os.getenv("FOUNDER_TAG", "@Oldx555")
-REF_HOURS = float(os.getenv("REF_HOURS", "1"))
-CHANNEL = os.getenv("CHANNEL_ID", "@oldxresmi")
-CHANNEL_URL = "https://t.me/oldxresmi"
+OFFICIAL_CHANNEL_URL = os.getenv("OFFICIAL_CHANNEL_URL", "https://t.me/oldxresmi").strip()
+OFFICIAL_CHANNEL_CHAT = "@" + OFFICIAL_CHANNEL_URL.rstrip("/").split("/")[-1]
+REF_HOURS = float(os.getenv("REF_HOURS", "1"))        # 1 referal = neçə saat (0.5 = 30 dəq)
+
 ADMIN_IDS = {ADMIN_ID} | {
-    int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",")
-    if x.lstrip("-").isdigit()
+    int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.lstrip("-").isdigit()
 }
 
-userbot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH,
-                         connection_retries=None, retry_delay=5, auto_reconnect=True)
+userbot = TelegramClient(
+    StringSession(SESSION_STRING), API_ID, API_HASH,
+    connection_retries=None, retry_delay=5, auto_reconnect=True
+)
+bot = Bot(token=BOT_TOKEN)
 
-# ---------------------------------------------------------------- Baza
+# ---------------------------------------------------------------- Müddət köməkçiləri
+def fmt_duration(hours: float) -> str:
+    total = int(round(float(hours) * 60))
+    if total < 60:
+        return f"{total} dəqiqə"
+    h, m = divmod(total, 60)
+    if m == 0:
+        return f"{h} saat"
+    return f"{h} saat {m} dəqiqə"
+
+
+_DUR_RE = re.compile(r"^\s*(\d+(?:[.,]\d+)?)\s*([a-zəıöüçşğ]*)\s*$", re.IGNORECASE)
+_MIN_UNITS = {"m", "min", "dq", "dəq", "deq", "dəqiqə", "deqiqe"}
+_HOUR_UNITS = {"", "h", "s", "sa", "saat", "hour"}
+
+
+def parse_duration(text: str):
+    """'30', '30dq', '90m', '2s', '1.5 saat' -> saat (float). Yanlışdırsa None."""
+    m = _DUR_RE.match(text or "")
+    if not m:
+        return None
+    value = float(m.group(1).replace(",", "."))
+    unit = m.group(2).lower()
+    if unit in _MIN_UNITS:
+        hours = value / 60
+    elif unit in _HOUR_UNITS:
+        hours = value
+    else:
+        return None
+    if hours <= 0 or hours > 24 * 30:
+        return None
+    return hours
+
+
+# ---------------------------------------------------------------- SQLite
+DB_PATH = os.getenv("DB_PATH", "sandiq.db")
 _db_lock = threading.RLock()
-_db = sqlite3.connect(os.getenv("DB_PATH", "sandiq.db"), check_same_thread=False)
+_db = sqlite3.connect(DB_PATH, check_same_thread=False)
 _db.row_factory = sqlite3.Row
 
 
-def run(sql: str, args=()):
-    with _db_lock:
-        cur = _db.execute(sql, args)
-        rows = cur.fetchall()
-        _db.commit()
-        return rows
-
-
-def one(sql: str, args=()):
-    rows = run(sql, args)
-    return rows[0] if rows else None
-
-
 def init_db():
-    for sql in (
-        "CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, username TEXT,"
-        " ref_count INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))",
-        "CREATE TABLE IF NOT EXISTS promocodes (id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        " code TEXT UNIQUE NOT NULL, owner_id INTEGER NOT NULL, hours REAL NOT NULL,"
-        " uses_left INTEGER DEFAULT 1, used INTEGER DEFAULT 0, used_in_chat TEXT,"
-        " created_at TEXT DEFAULT (datetime('now')))",
-        "CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        " chat_id TEXT UNIQUE NOT NULL, title TEXT, owner_id INTEGER,"
-        " activated INTEGER DEFAULT 0, box_enabled INTEGER DEFAULT 1,"
-        " mor_enabled INTEGER DEFAULT 1, expires_at TEXT,"
-        " created_at TEXT DEFAULT (datetime('now')))",
-        "CREATE TABLE IF NOT EXISTS referrals (id INTEGER PRIMARY KEY AUTOINCREMENT,"
-        " ref_code TEXT NOT NULL, user_id INTEGER NOT NULL,"
-        " created_at TEXT DEFAULT (datetime('now')), UNIQUE(ref_code, user_id))",
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
-        "CREATE TABLE IF NOT EXISTS promo_uses (code TEXT, user_id INTEGER, chat_id TEXT,"
-        " UNIQUE(code, user_id))",
-        "CREATE TABLE IF NOT EXISTS posted (msg_id INTEGER PRIMARY KEY)",
-    ):
-        run(sql)
+    with _db_lock:
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                ref_count INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS promocodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT UNIQUE NOT NULL,
+                owner_id INTEGER NOT NULL,
+                hours REAL NOT NULL,
+                uses_left INTEGER DEFAULT 1,
+                used INTEGER DEFAULT 0,
+                used_in_chat TEXT,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS promo_uses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                chat_id TEXT,
+                used_at TEXT DEFAULT (datetime('now')),
+                UNIQUE(code, user_id)
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT UNIQUE NOT NULL,
+                title TEXT,
+                owner_id INTEGER,
+                activated INTEGER DEFAULT 0,
+                box_enabled INTEGER DEFAULT 1,
+                mor_enabled INTEGER DEFAULT 1,
+                expires_at TEXT,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS referrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ref_code TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                created_at TEXT DEFAULT (datetime('now')),
+                UNIQUE(ref_code, user_id)
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        _db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('ref_hours', ?)", (str(REF_HOURS),))
+        _db.commit()
 
 
-def ref_hours() -> float:
-    row = one("SELECT value FROM settings WHERE key='ref_hours'")
-    return float(row["value"]) if row else REF_HOURS
+def get_setting(key: str, default: str = "") -> str:
+    with _db_lock:
+        row = _db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
 
 
-def fmt(hours: float) -> str:
-    h, m = divmod(round(hours * 60), 60)
-    return " ".join(x for x in (f"{h} saat" if h else "", f"{m} dəqiqə" if m else "") if x) or "0 dəqiqə"
+def set_setting(key: str, value: str):
+    with _db_lock:
+        _db.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        _db.commit()
 
 
-def ensure_user(user) -> sqlite3.Row:
-    run("INSERT OR IGNORE INTO users(user_id, username) VALUES(?, ?)", (user.id, user.username or ""))
-    return one("SELECT * FROM users WHERE user_id=?", (user.id,))
+# ---------------------------------------------------------------- İstifadəçilər
+def get_user(user_id: int):
+    with _db_lock:
+        return _db.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+
+
+def ensure_user(user_id: int, username: str = ""):
+    with _db_lock:
+        _db.execute(
+            "INSERT OR IGNORE INTO users(user_id, username) VALUES(?, ?)",
+            (user_id, username),
+        )
+        _db.commit()
+    return get_user(user_id)
+
+
+def inc_ref_count(user_id: int):
+    with _db_lock:
+        _db.execute("UPDATE users SET ref_count = ref_count + 1 WHERE user_id=?", (user_id,))
+        _db.commit()
+
+
+# ---------------------------------------------------------------- Promokodlar
+def generate_code() -> str:
+    chars = string.ascii_uppercase + string.digits
+    return "OLDX-" + "".join(random.choices(chars, k=6))
 
 
 def create_promo(owner_id: int, hours: float, uses: int = 1) -> str:
-    chars = string.ascii_uppercase + string.digits
-    while True:
-        code = "OLDX-" + "".join(secrets.choice(chars) for _ in range(6))
-        if not one("SELECT 1 FROM promocodes WHERE code=?", (code,)):
-            run("INSERT INTO promocodes(code, owner_id, hours, uses_left) VALUES(?, ?, ?, ?)",
-                (code, owner_id, hours, uses))
-            return code
-
-
-def my_promos(user_id: int):
-    return run("SELECT * FROM promocodes WHERE owner_id=? ORDER BY used, id DESC", (user_id,))
-
-
-def get_group(chat_id):
-    return one("SELECT * FROM groups WHERE chat_id=?", (str(chat_id),))
-
-
-def create_group(chat_id, title: str, owner_id: int):
-    run("INSERT OR IGNORE INTO groups(chat_id, title, owner_id) VALUES(?, ?, ?)",
-        (str(chat_id), title, owner_id))
-    run("UPDATE groups SET title=? WHERE chat_id=?", (title, str(chat_id)))
-
-
-def deactivate_expired():
-    run("UPDATE groups SET activated=0 WHERE activated=1 AND expires_at < ?",
-        (datetime.now().isoformat(timespec="seconds"),))
-
-
-def redeem(code: str, user_id: int, chat_id):
-    """Kodu yoxlayır, istifadə edir və qrupu aktivləşdirir. (ok, mesaj) qaytarır."""
+    """owner_id=0 -> ümumi promokod (admin yaradır, hər kəs istifadə edə bilər)."""
     with _db_lock:
-        deactivate_expired()
-        p = one("SELECT * FROM promocodes WHERE code=?", (code,))
-        g = get_group(chat_id)
+        while True:
+            code = generate_code()
+            if not _db.execute("SELECT 1 FROM promocodes WHERE code=?", (code,)).fetchone():
+                break
+        _db.execute(
+            "INSERT INTO promocodes(code, owner_id, hours, uses_left) VALUES(?, ?, ?, ?)",
+            (code, owner_id, hours, uses),
+        )
+        _db.commit()
+    return code
+
+
+def get_user_promos(owner_id: int, only_active: bool = False):
+    with _db_lock:
+        if only_active:
+            return _db.execute(
+                "SELECT * FROM promocodes WHERE owner_id=? AND used=0 ORDER BY id DESC",
+                (owner_id,),
+            ).fetchall()
+        return _db.execute(
+            "SELECT * FROM promocodes WHERE owner_id=? ORDER BY id DESC",
+            (owner_id,),
+        ).fetchall()
+
+
+def get_promo(code: str):
+    with _db_lock:
+        return _db.execute("SELECT * FROM promocodes WHERE code=?", (code,)).fetchone()
+
+
+def use_promo(code: str, user_id: int, chat_id: str) -> tuple:
+    with _db_lock:
+        p = get_promo(code)
         if not p:
             return False, "Promokod tapılmadı."
-        if not g:
-            return False, "Qrup tapılmadı."
         if p["owner_id"] not in (0, user_id):
             return False, "Bu promokod sizə aid deyil."
         if p["used"] or p["uses_left"] <= 0:
             return False, "Promokod artıq istifadə olunub."
-        if one("SELECT 1 FROM promo_uses WHERE code=? AND (user_id=? OR chat_id=?)",
-               (code, user_id, str(chat_id))):
-            return False, "Siz və ya bu qrup bu kodu artıq istifadə edib."
-        start = datetime.now()
-        if g["activated"] and g["expires_at"]:
-            start = max(start, datetime.fromisoformat(g["expires_at"]))
-        expires = (start + timedelta(hours=p["hours"])).isoformat(timespec="seconds")
-        run("INSERT INTO promo_uses VALUES(?, ?, ?)", (code, user_id, str(chat_id)))
-        run("UPDATE promocodes SET used = CASE WHEN uses_left<=1 THEN 1 ELSE 0 END,"
-            " uses_left = uses_left-1, used_in_chat=? WHERE code=?", (str(chat_id), code))
-        run("UPDATE groups SET activated=1, expires_at=? WHERE chat_id=?", (expires, str(chat_id)))
-    return True, f"Aktivləşdirildi: {fmt(p['hours'])}\nBitmə: {expires.replace('T', ' ')}"
+        if p["owner_id"] == 0:
+            already = _db.execute(
+                "SELECT 1 FROM promo_uses WHERE code=? AND user_id=?", (code, user_id)
+            ).fetchone()
+            if already:
+                return False, "Bu promokodu artıq istifadə etmisiniz."
+        left = p["uses_left"] - 1
+        _db.execute(
+            "UPDATE promocodes SET uses_left=?, used=?, used_in_chat=? WHERE code=?",
+            (left, 1 if left <= 0 else 0, str(chat_id), code),
+        )
+        _db.execute(
+            "INSERT OR IGNORE INTO promo_uses(code, user_id, chat_id) VALUES(?, ?, ?)",
+            (code, user_id, str(chat_id)),
+        )
+        _db.commit()
+    return True, "Promokod qəbul edildi."
 
 
-# ---------------------------------------------------------------- Sandıq mesajları
+# ---------------------------------------------------------------- Qruplar
+def get_group(chat_id) -> sqlite3.Row:
+    with _db_lock:
+        return _db.execute("SELECT * FROM groups WHERE chat_id=?", (str(chat_id),)).fetchone()
+
+
+def create_group(chat_id, title: str, owner_id: int):
+    with _db_lock:
+        _db.execute(
+            "INSERT OR IGNORE INTO groups(chat_id, title, owner_id) VALUES(?, ?, ?)",
+            (str(chat_id), title, owner_id),
+        )
+        _db.commit()
+    return get_group(chat_id)
+
+
+def activate_group(chat_id, hours: float):
+    now = datetime.now()
+    expires = now + timedelta(hours=hours)
+    with _db_lock:
+        g = get_group(chat_id)
+        if g and g["expires_at"] and g["activated"]:
+            try:
+                old_exp = datetime.fromisoformat(g["expires_at"])
+                if old_exp > now:
+                    expires = old_exp + timedelta(hours=hours)
+            except Exception:
+                pass
+        _db.execute(
+            "UPDATE groups SET activated=1, expires_at=? WHERE chat_id=?",
+            (expires.isoformat(timespec="seconds"), str(chat_id)),
+        )
+        _db.commit()
+
+
+def deactivate_group(chat_id):
+    with _db_lock:
+        _db.execute("UPDATE groups SET activated=0 WHERE chat_id=?", (str(chat_id),))
+        _db.commit()
+
+
+def deactivate_expired():
+    """Müddəti bitən qrupları deaktiv edir və onların siyahısını qaytarır."""
+    now = datetime.now().isoformat(timespec="seconds")
+    with _db_lock:
+        rows = _db.execute(
+            "SELECT * FROM groups WHERE activated=1 AND expires_at IS NOT NULL AND expires_at < ?",
+            (now,),
+        ).fetchall()
+        if rows:
+            _db.execute(
+                "UPDATE groups SET activated=0 WHERE activated=1 AND expires_at IS NOT NULL AND expires_at < ?",
+                (now,),
+            )
+            _db.commit()
+    return rows
+
+
+def get_active_groups():
+    deactivate_expired()
+    with _db_lock:
+        return _db.execute("SELECT * FROM groups WHERE activated=1").fetchall()
+
+
+def get_all_groups():
+    with _db_lock:
+        return _db.execute("SELECT * FROM groups ORDER BY id DESC").fetchall()
+
+
+def toggle_kind(chat_id, kind: str):
+    col = "box_enabled" if kind == "box" else "mor_enabled"
+    with _db_lock:
+        _db.execute(f"UPDATE groups SET {col} = 1 - {col} WHERE chat_id=?", (str(chat_id),))
+        _db.commit()
+    return get_group(chat_id)
+
+
+# ---------------------------------------------------------------- Referallar
+def add_referral(ref_code: str, user_id: int) -> bool:
+    with _db_lock:
+        cur = _db.execute(
+            "INSERT OR IGNORE INTO referrals(ref_code, user_id) VALUES(?, ?)",
+            (ref_code, user_id),
+        )
+        _db.commit()
+        return cur.rowcount > 0
+
+
+def count_referrals(ref_code: str) -> int:
+    with _db_lock:
+        row = _db.execute(
+            "SELECT COUNT(*) as cnt FROM referrals WHERE ref_code=?",
+            (ref_code,),
+        ).fetchone()
+        return row["cnt"] if row else 0
+
+
+# ---------------------------------------------------------------- Mesaj təhlili
 RE_USER = re.compile(r"TT[\s\-]*ID\s*:\s*@?([\w.\-]+)", re.IGNORECASE)
 RE_BOX = re.compile(r"BOX\s*:\s*(\d+\s*/\s*\d+)", re.IGNORECASE)
 RE_MOR = re.compile(r"MOR\s*~?\s*[ÇC]ANTA\s*:\s*(\d+\s*/\s*\d+)", re.IGNORECASE)
@@ -192,269 +397,993 @@ RE_CHANCE = re.compile(r"[ŞS]ANS\s*:\s*%?\s*(\d+)", re.IGNORECASE)
 
 
 def parse_message(text: str):
-    user, box, mor = RE_USER.search(text), RE_BOX.search(text), RE_MOR.search(text)
+    if not text:
+        return None
+    user = RE_USER.search(text)
+    box = RE_BOX.search(text)
+    mor = RE_MOR.search(text)
     if not user or not (box or mor):
         return None
-    ratio, viewers, chance = RE_RATIO.search(text), RE_VIEWERS.search(text), RE_CHANCE.search(text)
+    kind, value = ("mor", mor.group(1)) if mor else ("box", box.group(1))
+    ratio = RE_RATIO.search(text)
+    viewers = RE_VIEWERS.search(text)
+    chance = RE_CHANCE.search(text)
     ratio_v = ratio.group(1).replace(" ", "") if ratio else "-"
     if ratio_v != "-" and not ratio_v.lower().endswith("x"):
         ratio_v += "x"
     return {
-        "kind": "mor" if mor else "box",
+        "kind": kind,
         "username": user.group(1),
-        "value": (mor or box).group(1).replace(" ", ""),
+        "value": value.replace(" ", ""),
         "ratio": ratio_v,
-        "viewers": (viewers.group(1) if viewers else "") or "0",
-        "chance": chance.group(1) if chance else "-",
+        "viewers": (viewers.group(1) if viewers and viewers.group(1) else "0"),
+        "chance": (chance.group(1) if chance else "-"),
     }
 
 
-def build_post_text(d: dict) -> str:
-    e = {k: html.escape(str(v)) for k, v in d.items()}
-    line = "📦 Sandıq" if d["kind"] == "box" else "🟣 Mor çanta"
+def extract_url(message):
+    for row in message.buttons or []:
+        for button in row:
+            url = getattr(button, "url", None)
+            if url:
+                return url
+    return None
+
+
+def build_post_text(data: dict, kind: str) -> str:
+    e = lambda v: html.escape(str(v))
+    value_line = (
+        f"📦 Sandıq: <b>{e(data['value'])}</b>"
+        if kind == "box"
+        else f"🟣 Mor çanta: <b>{e(data['value'])}</b>"
+    )
     return (
         "🎁 <b>TİKTOK CANLI YAYIM MÜKAFATI</b>\n\n"
-        f"👤 İstifadəçi: @{e['username']}\n{line}: <b>{e['value']}</b>\n"
-        f"📊 Qazanma əmsalı: {e['ratio']}\n👁 İzləyici sayı: {e['viewers']}\n"
-        f"🎯 Qazanma ehtimalı: %{e['chance']}\n\n━━━━━━━━━━━━━━━━━━\n\n"
+        f"👤 İstifadəçi: @{e(data['username'])}\n"
+        f"{value_line}\n"
+        f"📊 Qazanma əmsalı: {e(data['ratio'])}\n"
+        f"👁 İzləyici sayı: {e(data['viewers'])}\n"
+        f"🎯 Qazanma ehtimalı: %{e(data['chance'])}\n\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
         "📢 Mükafatdan yararlanmaq üçün canlı yayıma keçid edin.\n\n"
         f"👑 Layihənin qurucusu: {FOUNDER_TAG}"
     )
 
 
-def _send_post_sync(chat_id, text: str, url: str):
-    payload = {
-        "chat_id": chat_id, "text": text, "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-        "reply_markup": {"inline_keyboard": [[{"text": "🔗 CANLI YAYIMA KEÇ", "url": url}]]},
-    }
+def build_markup(url: str) -> dict:
+    return {"inline_keyboard": [[{"text": "🔗 CANLI YAYIMA KEÇ", "url": url}]]}
+
+
+# ---------------------------------------------------------------- Bot API
+def _bot_api_sync(method: str, payload: dict):
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+    )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            resp.read()
+            return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Bot API {e.code}: {e.read().decode(errors='replace')}")
+        body = e.read().decode(errors="replace")
+        raise RuntimeError(f"Bot API {method} xətası {e.code}: {body}")
 
 
+async def bot_api(method: str, payload: dict):
+    result = await asyncio.to_thread(_bot_api_sync, method, payload)
+    if not result.get("ok"):
+        raise RuntimeError(f"Bot API {method}: {result}")
+    return result["result"]
+
+
+async def send_post(chat_id, text: str, url: str):
+    return await bot_api("sendMessage", {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "reply_markup": build_markup(url),
+    })
+
+
+# ---------------------------------------------------------------- Userbot
 in_progress = set()
 
 
-async def process_source_message(message):
-    if message.id in in_progress or one("SELECT 1 FROM posted WHERE msg_id=?", (message.id,)):
+async def process_source_message(msg_id: int):
+    if msg_id in in_progress:
         return
-    data = parse_message(message.raw_text or "")
-    if not data:
-        return
-    in_progress.add(message.id)
+    in_progress.add(msg_id)
     try:
-        url = next((b.url for row in message.buttons or [] for b in row if getattr(b, "url", None)),
-                   f"https://www.tiktok.com/@{data['username']}/live")
-        deactivate_expired()
-        column = "box_enabled" if data["kind"] == "box" else "mor_enabled"
+        message = await userbot.get_messages(SOURCE, ids=msg_id)
+        if message is None:
+            return
+        data = parse_message(message.raw_text or "")
+        if not data:
+            return
+        url = extract_url(message) or f"https://www.tiktok.com/@{data['username']}/live"
+        groups = get_active_groups()
+        if not groups:
+            log.info("Aktiv qrup yoxdur")
+            return
+        text = build_post_text(data, data["kind"])
         sent = 0
-        for g in run(f"SELECT * FROM groups WHERE activated=1 AND {column}=1"):
+        for g in groups:
+            if data["kind"] == "box" and not g["box_enabled"]:
+                continue
+            if data["kind"] == "mor" and not g["mor_enabled"]:
+                continue
             try:
-                await asyncio.to_thread(_send_post_sync, g["chat_id"], build_post_text(data), url)
+                await send_post(g["chat_id"], text, url)
                 sent += 1
             except Exception as e:
                 log.error("Xəta (%s): %s", g["chat_id"], e)
-        if sent:  # redaktə olunanda təkrar göndərilməsin
-            run("INSERT OR IGNORE INTO posted VALUES(?)", (message.id,))
         log.info("Göndərildi: @%s → %s qrup", data["username"], sent)
+    except Exception:
+        log.exception("Xəta (id=%s)", msg_id)
     finally:
-        in_progress.discard(message.id)
+        in_progress.discard(msg_id)
 
 
 @userbot.on(events.NewMessage(chats=SOURCE))
+async def on_source_new(event):
+    asyncio.create_task(process_source_message(event.message.id))
+
+
 @userbot.on(events.MessageEdited(chats=SOURCE))
-async def on_source(event):
-    await process_source_message(event.message)
+async def on_source_edit(event):
+    asyncio.create_task(process_source_message(event.message.id))
 
 
-# ---------------------------------------------------------------- Menyular
-def back(data: str = "main_menu"):
-    return [Btn("⬅️ Geri", callback_data=data)]
+# ---------------------------------------------------------------- Ümumi köməkçilər
+def ref_code_for(user_id: int) -> str:
+    return f"ref_{user_id}"
 
 
-def main_menu():
-    return Kb([
-        [Btn("➕ Botu qrupa əlavə et", url=f"https://t.me/{BOT_USERNAME}?startgroup=true")],
-        [Btn("👥 Referal gətir", callback_data="referral"), Btn("🎁 Promokodlarım", callback_data="my_promos")],
-        [Btn("🔑 Promokod aktivləşdir", callback_data="promo_help")],
-        [Btn("🤖 Qruplarım", callback_data="my_groups"), Btn("📊 Statistikam", callback_data="my_stats")],
-        [Btn("📢 Rəsmi kanal", url=CHANNEL_URL),
-         Btn("💬 Dəstək", url=f"https://t.me/{FOUNDER_TAG.lstrip('@')}")],
-        [Btn("📜 Qaydalar", callback_data="rules")],
+def ref_link_for(user_id: int) -> str:
+    return f"https://t.me/{BOT_USERNAME}?start={ref_code_for(user_id)}"
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
+def can_manage(group, user_id: int) -> bool:
+    return bool(group) and (is_admin(user_id) or group["owner_id"] == user_id)
+
+
+def main_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Botu qrupa əlavə et", url=f"https://t.me/{BOT_USERNAME}?startgroup=true")],
+        [InlineKeyboardButton("👥 Referal gətir", callback_data="referral"),
+         InlineKeyboardButton("🎁 Promokodlarım", callback_data="my_promos")],
+        [InlineKeyboardButton("🔑 Promokod aktivləşdir", callback_data="promo_help:0")],
+        [InlineKeyboardButton("🤖 Qruplarım", callback_data="my_groups"),
+         InlineKeyboardButton("📊 Statistikam", callback_data="my_stats")],
+        [InlineKeyboardButton("📢 Rəsmi kanal", url=OFFICIAL_CHANNEL_URL),
+         InlineKeyboardButton("💬 Dəstək", url=f"https://t.me/{FOUNDER_TAG.lstrip('@')}")],
+        [InlineKeyboardButton("📜 Qaydalar", callback_data="rules")],
     ])
 
 
-def group_menu(chat_id):
-    return Kb([
-        [Btn("🔑 Promokod aktivləşdir", callback_data=f"ghelp:{chat_id}")],
-        [Btn("👥 Referal gətir", callback_data="gref")],
-        [Btn("📊 Qrupun vəziyyəti", callback_data=f"group_status:{chat_id}")],
-    ])
-
-
-def admin_menu():
-    return Kb([
-        [Btn("📊 Statistika", callback_data="adm:stats"), Btn("👥 Qruplar", callback_data="adm:groups")],
-        [Btn("⏳ Saatlıq kod", callback_data="adm:new:h"), Btn("⏱ Dəqiqəlik kod", callback_data="adm:new:m")],
-        [Btn("📢 Kanala saatlıq", callback_data="adm:chan:h"),
-         Btn("📢 Kanala dəqiqəlik", callback_data="adm:chan:m")],
-        [Btn("📋 Kodlar", callback_data="adm:list"), Btn("🗑 Kod sil", callback_data="adm:del")],
-        [Btn("🎁 Referal saatı", callback_data="adm:ref")],
-    ])
-
-
-MAIN_TEXT = ("🤖 <b>OLD X SANDIQ BOT</b>\n\nTikTok canlı yayım sandıq bildirişlərini "
-             "qrupunuzda avtomatik paylaşan bot.\n\nAşağıdakı menyudan istifadə edin:")
-GROUP_TEXT = ("🤖 <b>OLD X SANDIQ BOT</b>\n\nSandıq bildirişlərini aktivləşdirmək üçün "
-              "promokod istifadə edin:\n<code>/promo KOD</code>")
-
-
-async def show(q, text: str, rows):
+async def safe_edit(query, text: str, **kwargs):
     try:
-        await q.edit_message_text(text, parse_mode="HTML", disable_web_page_preview=True,
-                                  reply_markup=rows if isinstance(rows, Kb) else Kb(rows))
-    except BadRequest as e:
+        await query.edit_message_text(text, **kwargs)
+    except Exception as e:
         if "not modified" not in str(e).lower():
-            raise
+            log.warning("edit_message_text xətası: %s", e)
 
 
-# ---------------------------------------------------------------- Komandalar
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat, user, message = update.effective_chat, update.effective_user, update.effective_message
-    if chat.type != "private":
-        create_group(chat.id, chat.title or "", user.id)
-        await message.reply_text(GROUP_TEXT, parse_mode="HTML", reply_markup=group_menu(chat.id))
+async def give_promo_for_referral(user_id: int, ref_user_id: int):
+    hours = float(get_setting("ref_hours", str(REF_HOURS)))
+    code = create_promo(user_id, hours, 1)
+    inc_ref_count(user_id)
+    try:
+        await bot.send_message(
+            chat_id=user_id,
+            text=(
+                "🎉 <b>Təbriklər! Yeni referal qazandınız.</b>\n\n"
+                "Sizin üçün avtomatik promokod yaradıldı!\n\n"
+                f"🔑 Promokod: <code>{code}</code>\n"
+                f"⏳ Aktivlik müddəti: {fmt_duration(hours)}\n"
+                "🎟 İstifadə sayı: 1 dəfə\n"
+                "📌 Status: İstifadə olunmayıb\n\n"
+                "Promokodu öz Telegram qrupunuzda aktivləşdirə bilərsiniz."
+            ),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🚀 Promokodu aktivləşdir", callback_data=f"promo_use:{code}")],
+                [InlineKeyboardButton("🎁 Promokodlarım", callback_data="my_promos")],
+            ]),
+        )
+    except Exception:
+        log.exception("Promokod bildirişi göndərilmədi (user=%s)", user_id)
+
+
+# ---------------------------------------------------------------- Bot: qrup əlavə edilməsi
+async def handle_new_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    member = update.my_chat_member
+    chat = update.effective_chat
+    if not chat or not member:
         return
-    is_new = not one("SELECT 1 FROM users WHERE user_id=?", (user.id,))
-    ensure_user(user)
-    arg = context.args[0] if context.args else ""
-    match = re.fullmatch(r"ref_(\d+)", arg)
-    if is_new and match:  # yalnız yeni istifadəçi referal sayılır
-        owner = int(match.group(1))
-        if owner != user.id and one("SELECT 1 FROM users WHERE user_id=?", (owner,)):
-            run("INSERT OR IGNORE INTO referrals(ref_code, user_id) VALUES(?, ?)", (arg, user.id))
-            run("UPDATE users SET ref_count = ref_count + 1 WHERE user_id=?", (owner,))
-            hours = ref_hours()
-            code = create_promo(owner, hours)
-            try:
-                await context.bot.send_message(
-                    owner, f"🎉 Yeni referal!\n\n🔑 <code>{code}</code>\n⏳ {fmt(hours)}",
-                    parse_mode="HTML",
-                    reply_markup=Kb([[Btn("🚀 Aktivləşdir", callback_data=f"promo_use:{code}")]]))
-            except Exception:
-                log.exception("Referal bildirişi göndərilmədi")
-    await message.reply_text(MAIN_TEXT, parse_mode="HTML", reply_markup=main_menu())
-
-
-async def cmd_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat, user, message = update.effective_chat, update.effective_user, update.effective_message
     if chat.type not in ("group", "supergroup"):
-        await message.reply_text("Promokodu qrupun içində yazın: /promo KOD")
+        return
+    if member.new_chat_member.status not in ("member", "administrator"):
+        return
+    owner_id = member.from_user.id if member.from_user else 0
+    g = get_group(chat.id)
+    if not g:
+        g = create_group(chat.id, chat.title or "", owner_id)
+        log.info("Yeni qrup: %s (%s)", chat.title, chat.id)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔑 Promokod aktivləşdir", callback_data=f"promo_help:{chat.id}")],
+        [InlineKeyboardButton("👥 Referal gətir", callback_data="referral")],
+        [InlineKeyboardButton("📊 Qrupun vəziyyəti", callback_data=f"group_status:{chat.id}")],
+    ])
+    text = (
+        "🤖 <b>OLD X SANDIQ BOT</b>\n\n"
+        "Bot qrupunuza uğurla əlavə edildi!\n\n"
+        "📌 Status: Aktiv deyil\n\n"
+        "TikTok normal və mor sandıq bildirişlərini aktivləşdirmək üçün promokod istifadə edin.\n\n"
+        "🎁 Promokod qazanmağın iki yolu:\n"
+        "👥 Referal gətir — hər referala promokod qazan.\n"
+        f"📢 Rəsmi kanalı izlə — gündəlik promokodlar: {OFFICIAL_CHANNEL_URL}\n\n"
+        "📦 Normal sandıq\n🟣 Mor sandıq\n⚡ Avtomatik paylaşım"
+    )
+    try:
+        await bot.send_message(chat_id=chat.id, text=text, reply_markup=kb,
+                               parse_mode="HTML", disable_web_page_preview=True)
+    except Exception:
+        log.exception("Salam mesajı göndərilmədi (chat=%s)", chat.id)
+
+
+# ---------------------------------------------------------------- /start
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    ensure_user(user.id, user.username or "")
+    args = context.args
+
+    if args and args[0].startswith("ref_"):
+        ref_code = args[0]
+        try:
+            ref_owner_id = int(ref_code.split("_")[1])
+        except (ValueError, IndexError):
+            ref_owner_id = 0
+        if ref_owner_id and ref_owner_id != user.id and get_user(ref_owner_id):
+            if add_referral(ref_code, user.id):
+                await give_promo_for_referral(ref_owner_id, user.id)
+
+    await update.message.reply_text(
+        "🤖 <b>OLD X SANDIQ BOT</b>\n\n"
+        "TikTok canlı yayım sandıq bildirişlərini qrupunuzda avtomatik paylaşan bot.\n\n"
+        "Aşağıdakı menyudan istifadə edin:",
+        reply_markup=main_menu_kb(),
+        parse_mode="HTML",
+    )
+
+
+# ---------------------------------------------------------------- Referal
+async def cb_referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    u = ensure_user(user.id, user.username or "")
+    hours = float(get_setting("ref_hours", str(REF_HOURS)))
+    ref_link = ref_link_for(user.id)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Referal linkimi paylaş",
+                              url=f"https://t.me/share/url?url={ref_link}")],
+        [InlineKeyboardButton("🎁 Promokodlarım", callback_data="my_promos")],
+        [InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")],
+    ])
+    await safe_edit(
+        query,
+        "👥 <b>REFERAL SİSTEMİ</b>\n\n"
+        "Dostlarınızı dəvət edin və avtomatik promokod qazanın!\n\n"
+        f"🎁 1 referal = {fmt_duration(hours)} promokod\n\n"
+        f"👥 Referal sayı: {u['ref_count']}\n"
+        f"🎟 Qazanılan promokod: {len(get_user_promos(user.id))}\n"
+        f"⏳ Ümumi qazanılan müddət: {fmt_duration(u['ref_count'] * hours)}\n\n"
+        f"🔗 Sizin referal linkiniz:\n<code>{ref_link}</code>",
+        parse_mode="HTML",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+# ---------------------------------------------------------------- Promokodlarım
+async def cb_my_promos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    promos = get_user_promos(user.id)
+    if not promos:
+        await safe_edit(
+            query,
+            "🎁 Sizin hələ promokodunuz yoxdur.\n\n"
+            "Referal gətirərək promokod qazanın.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("👥 Referal gətir", callback_data="referral")],
+                [InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")],
+            ]),
+        )
+        return
+    lines = []
+    active = 0
+    total_hours = 0
+    for p in promos[:20]:
+        if p["used"]:
+            lines.append(f"⚪ <code>{p['code']}</code> — {fmt_duration(p['hours'])} — İstifadə edilib")
+        else:
+            lines.append(f"🟢 <code>{p['code']}</code> — {fmt_duration(p['hours'])} — İstifadə olunmayıb")
+            active += 1
+            total_hours += p["hours"]
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Promokodları birləşdir", callback_data="merge_promos")],
+        [InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")],
+    ])
+    await safe_edit(
+        query,
+        "🎁 <b>MƏNİM PROMOKODLARIM</b>\n\n" + "\n".join(lines) +
+        f"\n\n🎟 Aktiv promokod: {active}\n⏳ Mövcud aktivlik müddəti: {fmt_duration(total_hours)}",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+
+
+async def cb_merge_promos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    promos = get_user_promos(user.id, only_active=True)
+    if len(promos) < 2:
+        await safe_edit(
+            query,
+            "❌ Birləşdirmək üçün ən azı 2 aktiv promokod lazımdır.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Geri", callback_data="my_promos")]]),
+        )
+        return
+    total_hours = sum(p["hours"] for p in promos)
+    with _db_lock:
+        for p in promos:
+            _db.execute("UPDATE promocodes SET used=1, uses_left=0 WHERE id=?", (p["id"],))
+        _db.commit()
+    new_code = create_promo(user.id, total_hours, 1)
+    await safe_edit(
+        query,
+        "✅ Promokodlar birləşdirildi!\n\n"
+        f"🔑 Yeni promokod: <code>{new_code}</code>\n"
+        f"⏳ Müddət: {fmt_duration(total_hours)}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Geri", callback_data="my_promos")]]),
+    )
+
+
+# ---------------------------------------------------------------- Promokod aktivləşdirmə
+async def cb_promo_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await safe_edit(
+        query,
+        "🔑 Promokodu aktivləşdirmək üçün qrupda belə yazın:\n\n"
+        "<code>/promo KOD</code>\n\n"
+        "Məsələn: <code>/promo OLDX-A7K9P2</code>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")]]),
+    )
+
+
+async def cb_promo_use(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    code = query.data.split(":", 1)[1]
+    await safe_edit(
+        query,
+        "🔑 Promokodu aktivləşdirmək üçün qrupda yazın:\n\n"
+        f"<code>/promo {code}</code>",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")]]),
+    )
+
+
+# ---------------------------------------------------------------- Qruplarım
+async def cb_my_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    with _db_lock:
+        groups = _db.execute(
+            "SELECT * FROM groups WHERE owner_id=? ORDER BY id DESC", (user.id,)
+        ).fetchall()
+    if not groups:
+        await safe_edit(
+            query,
+            "🤖 Sizin hələ qrupunuz yoxdur.\n\n"
+            "Botu qrupunuza əlavə edin.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("➕ Botu qrupa əlavə et", url=f"https://t.me/{BOT_USERNAME}?startgroup=true")],
+                [InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")],
+            ]),
+        )
+        return
+    lines = []
+    for g in groups[:20]:
+        status = "✅ Aktiv" if g["activated"] else "⏳ Gözlənilir"
+        exp = ""
+        if g["activated"] and g["expires_at"]:
+            exp = f"\n   ⏳ Bitmə: {g['expires_at']}"
+        lines.append(f"📌 <b>{html.escape(g['title'] or '-')}</b>\n   {status}{exp}")
+    await safe_edit(
+        query,
+        "🤖 <b>Qruplarım</b>\n\n" + "\n\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")]]),
+    )
+
+
+# ---------------------------------------------------------------- Statistikam
+async def cb_my_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    user = query.from_user
+    u = ensure_user(user.id, user.username or "")
+    promos = get_user_promos(user.id)
+    active_promos = [p for p in promos if not p["used"]]
+    total_hours = sum(p["hours"] for p in active_promos)
+    await safe_edit(
+        query,
+        "📊 <b>Statistikam</b>\n\n"
+        f"👥 Referal: {u['ref_count']}\n"
+        f"🎟 Ümumi promokod: {len(promos)}\n"
+        f"🟢 Aktiv promokod: {len(active_promos)}\n"
+        f"⏳ Mövcud müddət: {fmt_duration(total_hours)}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")]]),
+    )
+
+
+# ---------------------------------------------------------------- Qrup statusu
+async def cb_group_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.data.split(":", 1)[1]
+    g = get_group(chat_id)
+    if not g:
+        await safe_edit(query, "Qrup tapılmadı.")
+        return
+    status = "✅ Aktiv" if g["activated"] else "⏳ Gözlənilir"
+    exp = f"\n⏳ Bitmə: {g['expires_at']}" if g["activated"] and g["expires_at"] else ""
+    rows = []
+    if can_manage(g, query.from_user.id):
+        rows.append([InlineKeyboardButton("⚙️ Sandıq seçimi", callback_data=f"settings:{chat_id}")])
+    await safe_edit(
+        query,
+        "📊 <b>Qrupun vəziyyəti</b>\n\n"
+        f"📌 Status: {status}{exp}\n"
+        f"📦 Normal sandıq: {'✅' if g['box_enabled'] else '❌'}\n"
+        f"🟣 Mor sandıq: {'✅' if g['mor_enabled'] else '❌'}",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+    )
+
+
+# ---------------------------------------------------------------- Sandıq seçimi
+async def cb_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    chat_id = query.data.split(":", 1)[1]
+    g = get_group(chat_id)
+    if not g or not can_manage(g, query.from_user.id):
+        await query.answer("⛔ İcazə yoxdur.", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"📦 Normal sandıq: {'✅' if g['box_enabled'] else '❌'}", callback_data=f"tog_box:{chat_id}")],
+        [InlineKeyboardButton(f"🟣 Mor sandıq: {'✅' if g['mor_enabled'] else '❌'}", callback_data=f"tog_mor:{chat_id}")],
+    ])
+    await safe_edit(
+        query,
+        "⚙️ <b>Sandıq seçimi</b>\n\n"
+        f"📦 Normal sandıq: {'✅' if g['box_enabled'] else '❌'}\n"
+        f"🟣 Mor sandıq: {'✅' if g['mor_enabled'] else '❌'}",
+        parse_mode="HTML",
+        reply_markup=kb,
+    )
+
+
+async def cb_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    action, chat_id = query.data.split(":", 1)
+    g = get_group(chat_id)
+    if not g or not can_manage(g, query.from_user.id):
+        await query.answer("⛔ İcazə yoxdur.", show_alert=True)
+        return
+    kind = "box" if action == "tog_box" else "mor"
+    toggle_kind(chat_id, kind)
+    await cb_settings(update, context)
+
+
+# ---------------------------------------------------------------- /promo
+async def cmd_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat = update.effective_chat
+    user = update.effective_user
+    if chat.type not in ("group", "supergroup"):
+        await update.message.reply_text("Promokodu qrupun içində yazın: /promo KOD")
         return
     if not context.args:
-        await message.reply_text("İstifadə: /promo KOD")
+        await update.message.reply_text("İstifadə: /promo KOD")
         return
-    create_group(chat.id, chat.title or "", user.id)
-    ok, msg = redeem(context.args[0].strip().upper(), user.id, chat.id)
-    await message.reply_text(("✅ " if ok else "❌ ") + msg)
+    ensure_user(user.id, user.username or "")
+    if not get_group(chat.id):
+        create_group(chat.id, chat.title or "", user.id)
+    code = context.args[0].strip().upper()
+    p = get_promo(code)
+    if not p:
+        await update.message.reply_text("❌ Promokod tapılmadı.")
+        return
+    ok, msg = use_promo(code, user.id, chat.id)
+    if not ok:
+        await update.message.reply_text(f"❌ {msg}")
+        return
+    activate_group(chat.id, p["hours"])
+    g = get_group(chat.id)
+    await update.message.reply_text(
+        "✅ <b>Promokod aktivləşdirildi!</b>\n\n"
+        f"🔑 Promokod: <code>{code}</code>\n"
+        f"⏳ Aktivlik: {fmt_duration(p['hours'])}\n"
+        f"📌 Bitmə: {g['expires_at']}",
+        parse_mode="HTML",
+    )
+
+
+# ================================================================ ADMİN PANELİ
+def admin_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Statistika", callback_data="adm:stats")],
+        [InlineKeyboardButton("➕ Promokod yarat", callback_data="adm:create_promo")],
+        [InlineKeyboardButton("📋 Son promokodlar", callback_data="adm:all_promos")],
+        [InlineKeyboardButton("👥 Qruplar", callback_data="adm:groups")],
+        [InlineKeyboardButton("⏳ Referal müddəti", callback_data="adm:ref_hours")],
+    ])
+
+
+def admin_back_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Admin panel", callback_data="adm:menu")]])
+
+
+ADMIN_TITLE = "🛠 <b>OLD X SANDIQ — ADMİN PANELİ</b>\n\nƏməliyyat seçin:"
+
+DURATION_PRESETS = [
+    ("15 dəq", "15m"), ("30 dəq", "30m"), ("1 saat", "1h"),
+    ("3 saat", "3h"), ("12 saat", "12h"), ("24 saat", "24h"),
+]
+USES_PRESETS = [1, 5, 10, 50, 100]
 
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id not in ADMIN_IDS or update.effective_chat.type != "private":
+    if not is_admin(update.effective_user.id):
         return
-    context.user_data.pop("adm", None)
-    await update.effective_message.reply_text("🛠 Admin paneli", reply_markup=admin_menu())
-
-
-async def on_added(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    m, chat = update.my_chat_member, update.effective_chat
-    if chat.type not in ("group", "supergroup"):
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Admin panelini bota şəxsi mesajda açın.")
         return
-    if m.new_chat_member.status in ("left", "kicked"):
-        run("UPDATE groups SET activated=0, expires_at=expires_at WHERE chat_id=?", (str(chat.id),))
-        return
-    old = get_group(chat.id)
-    create_group(chat.id, chat.title or "", old["owner_id"] if old else m.from_user.id)
-    if old and old["expires_at"] and old["expires_at"] > datetime.now().isoformat(timespec="seconds"):
-        run("UPDATE groups SET activated=1 WHERE chat_id=?", (str(chat.id),))
-    if m.old_chat_member.status in ("left", "kicked"):
-        await context.bot.send_message(chat.id, GROUP_TEXT, parse_mode="HTML",
-                                       reply_markup=group_menu(chat.id))
+    context.user_data.pop("adm_state", None)
+    await update.message.reply_text(ADMIN_TITLE, reply_markup=admin_menu_kb(), parse_mode="HTML")
 
 
-# ---------------------------------------------------------------- Admin
-async def admin_button(q, context, parts):
-    action = parts[1]
-    context.user_data.pop("adm", None)
-    deactivate_expired()
-    if action == "stats":
-        c = lambda sql: one(sql)[0]
-        text = (f"👤 İstifadəçi: {c('SELECT COUNT(*) FROM users')}\n"
-                f"👥 Qrup: {c('SELECT COUNT(*) FROM groups')}\n"
-                f"✅ Aktiv qrup: {c('SELECT COUNT(*) FROM groups WHERE activated=1')}\n"
-                f"🎟 Promokod: {c('SELECT COUNT(*) FROM promocodes')}\n"
-                f"🤝 Referal: {c('SELECT COUNT(*) FROM referrals')}")
-    elif action == "groups":
-        rows = run("SELECT * FROM groups ORDER BY activated DESC, id DESC LIMIT 20")
-        text = "\n".join(f"{'✅' if g['activated'] else '❌'} {html.escape(g['title'] or '-')}"
-                         for g in rows) or "Qrup yoxdur."
-    elif action == "list":
-        rows = run("SELECT * FROM promocodes WHERE used=0 ORDER BY id DESC LIMIT 25")
-        text = "\n".join(f"<code>{p['code']}</code> — {fmt(p['hours'])} — qalıq: {p['uses_left']}"
-                         for p in rows) or "Aktiv kod yoxdur."
-    elif action in ("new", "chan"):
-        context.user_data["adm"] = (action, parts[2])
-        unit = "saat" if parts[2] == "h" else "dəqiqə"
-        text = f"İki rəqəm yazın: {unit} və istifadə sayı.\nMəsələn: <code>2 10</code>"
-    elif action == "del":
-        context.user_data["adm"] = ("del", "")
-        text = "Silmək istədiyiniz kodu yazın:"
+def promo_card(code: str, hours: float, uses: int) -> str:
+    return (
+        "✅ <b>Promokod yaradıldı</b>\n\n"
+        f"🔑 Kod: <code>{code}</code>\n"
+        f"⏳ Müddət: {fmt_duration(hours)}\n"
+        f"🎟 İstifadə sayı: {uses}\n"
+        "👤 Növ: ümumi (hər istifadəçi bir dəfə istifadə edə bilər)\n\n"
+        f"Aktivləşdirmək üçün qrupda: <code>/promo {code}</code>"
+    )
+
+
+async def admin_finish_create(update_obj, context, hours: float, uses: int, via_query: bool):
+    code = create_promo(0, hours, uses)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Rəsmi kanala göndər", callback_data=f"adm:post:{code}")],
+        [InlineKeyboardButton("➕ Yenisini yarat", callback_data="adm:create_promo")],
+        [InlineKeyboardButton("⬅️ Admin panel", callback_data="adm:menu")],
+    ])
+    context.user_data.pop("adm_state", None)
+    context.user_data.pop("new_hours", None)
+    text = promo_card(code, hours, uses)
+    if via_query:
+        await safe_edit(update_obj, text, parse_mode="HTML", reply_markup=kb)
     else:
-        context.user_data["adm"] = ("ref", "")
-        text = f"1 referal = {fmt(ref_hours())}\nYeni dəyəri saatla yazın (məs: 0.5):"
-    await show(q, text, admin_menu())
+        await update_obj.reply_text(text, parse_mode="HTML", reply_markup=kb)
+
+
+async def cb_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(query.from_user.id):
+        await query.answer("⛔ İcazə yoxdur.", show_alert=True)
+        return
+    await query.answer()
+    data = query.data
+
+    if data == "adm:menu":
+        context.user_data.pop("adm_state", None)
+        await safe_edit(query, ADMIN_TITLE, parse_mode="HTML", reply_markup=admin_menu_kb())
+
+    elif data == "adm:stats":
+        with _db_lock:
+            users = _db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+            groups = _db.execute("SELECT COUNT(*) c FROM groups").fetchone()["c"]
+            active = _db.execute("SELECT COUNT(*) c FROM groups WHERE activated=1").fetchone()["c"]
+            promos = _db.execute("SELECT COUNT(*) c FROM promocodes").fetchone()["c"]
+            used = _db.execute("SELECT COUNT(*) c FROM promo_uses").fetchone()["c"]
+            refs = _db.execute("SELECT COUNT(*) c FROM referrals").fetchone()["c"]
+        hours = float(get_setting("ref_hours", str(REF_HOURS)))
+        await safe_edit(
+            query,
+            "📊 <b>Statistika</b>\n\n"
+            f"👤 İstifadəçi: {users}\n"
+            f"👥 Qrup: {groups}\n"
+            f"✅ Aktiv qrup: {active}\n"
+            f"🎟 Promokod: {promos}\n"
+            f"🔓 Promokod istifadəsi: {used}\n"
+            f"🤝 Referal: {refs}\n"
+            f"⏳ Referal müddəti: {fmt_duration(hours)}",
+            parse_mode="HTML",
+            reply_markup=admin_back_kb(),
+        )
+
+    elif data == "adm:create_promo":
+        context.user_data.pop("adm_state", None)
+        rows = []
+        for i in range(0, len(DURATION_PRESETS), 3):
+            rows.append([
+                InlineKeyboardButton(label, callback_data=f"adm:dur:{val}")
+                for label, val in DURATION_PRESETS[i:i + 3]
+            ])
+        rows.append([InlineKeyboardButton("✍️ Özüm yazım", callback_data="adm:dur_custom")])
+        rows.append([InlineKeyboardButton("⬅️ Admin panel", callback_data="adm:menu")])
+        await safe_edit(
+            query,
+            "➕ <b>Promokod yarat</b>\n\n1️⃣ Aktivlik müddətini seçin:",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    elif data.startswith("adm:dur:"):
+        hours = parse_duration(data.split(":", 2)[2])
+        if hours is None:
+            return
+        context.user_data["new_hours"] = hours
+        await admin_ask_uses(query, hours)
+
+    elif data == "adm:dur_custom":
+        context.user_data["adm_state"] = "create_dur"
+        await safe_edit(
+            query,
+            "✍️ Müddəti yazın.\n\nNümunələr:\n"
+            "<code>30dq</code> — 30 dəqiqə\n"
+            "<code>90dq</code> — 90 dəqiqə\n"
+            "<code>2s</code> — 2 saat\n"
+            "<code>1.5s</code> — 1 saat 30 dəqiqə",
+            parse_mode="HTML",
+            reply_markup=admin_back_kb(),
+        )
+
+    elif data.startswith("adm:uses:"):
+        hours = context.user_data.get("new_hours")
+        if hours is None:
+            await safe_edit(query, "Sessiya bitdi, yenidən başlayın.", reply_markup=admin_back_kb())
+            return
+        uses = int(data.split(":", 2)[2])
+        await admin_finish_create(query, context, hours, uses, via_query=True)
+
+    elif data == "adm:uses_custom":
+        context.user_data["adm_state"] = "create_uses"
+        await safe_edit(query, "✍️ İstifadə sayını yazın (məsələn: 25):", reply_markup=admin_back_kb())
+
+    elif data == "adm:all_promos":
+        with _db_lock:
+            rows = _db.execute("SELECT * FROM promocodes ORDER BY id DESC LIMIT 15").fetchall()
+        if not rows:
+            text = "📋 Promokod yoxdur."
+        else:
+            lines = []
+            for p in rows:
+                kind = "🌐" if p["owner_id"] == 0 else "👤"
+                state = "⚪" if p["used"] or p["uses_left"] <= 0 else "🟢"
+                lines.append(
+                    f"{state}{kind} <code>{p['code']}</code> — {fmt_duration(p['hours'])} — qalıb: {p['uses_left']}"
+                )
+            text = "📋 <b>Son promokodlar</b>\n\n" + "\n".join(lines) + "\n\n🌐 ümumi  👤 şəxsi  🟢 aktiv  ⚪ bitib"
+        await safe_edit(query, text, parse_mode="HTML", reply_markup=admin_back_kb())
+
+    elif data == "adm:ref_hours":
+        context.user_data["adm_state"] = "ref_dur"
+        current = float(get_setting("ref_hours", str(REF_HOURS)))
+        await safe_edit(
+            query,
+            f"⏳ Hazırkı referal müddəti: <b>{fmt_duration(current)}</b>\n\n"
+            "Yeni müddəti yazın:\n"
+            "<code>30dq</code>, <code>1s</code>, <code>2.5s</code>",
+            parse_mode="HTML",
+            reply_markup=admin_back_kb(),
+        )
+
+    elif data == "adm:groups":
+        groups = get_all_groups()[:15]
+        if not groups:
+            await safe_edit(query, "👥 Qrup yoxdur.", reply_markup=admin_back_kb())
+            return
+        lines = []
+        rows = []
+        for g in groups:
+            title = html.escape(g["title"] or str(g["chat_id"]))
+            if g["activated"]:
+                lines.append(f"✅ {title} — {g['expires_at']}")
+                rows.append([InlineKeyboardButton(f"⛔ Dayandır: {(g['title'] or '')[:20]}",
+                                                  callback_data=f"adm:deact:{g['chat_id']}")])
+            else:
+                lines.append(f"⏳ {title}")
+        rows.append([InlineKeyboardButton("⬅️ Admin panel", callback_data="adm:menu")])
+        await safe_edit(
+            query,
+            "👥 <b>Qruplar</b>\n\n" + "\n".join(lines),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    elif data.startswith("adm:deact:"):
+        chat_id = data.split(":", 2)[2]
+        deactivate_group(chat_id)
+        try:
+            await bot.send_message(chat_id=chat_id, text="⛔ Bu qrupun aktivliyi admin tərəfindən dayandırıldı.")
+        except Exception:
+            pass
+        await safe_edit(query, "✅ Qrup deaktiv edildi.", reply_markup=admin_back_kb())
+
+    elif data.startswith("adm:post:"):
+        code = data.split(":", 2)[2]
+        p = get_promo(code)
+        if not p:
+            await safe_edit(query, "Promokod tapılmadı.", reply_markup=admin_back_kb())
+            return
+        try:
+            await bot.send_message(
+                chat_id=OFFICIAL_CHANNEL_CHAT,
+                text=(
+                    "🎁 <b>YENİ PROMOKOD</b>\n\n"
+                    f"🔑 Kod: <code>{p['code']}</code>\n"
+                    f"⏳ Müddət: {fmt_duration(p['hours'])}\n"
+                    f"🎟 İstifadə sayı: {p['uses_left']}\n\n"
+                    "Qrupunuzda yazın:\n"
+                    f"<code>/promo {p['code']}</code>\n\n"
+                    f"👑 {FOUNDER_TAG}"
+                ),
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🤖 Botu aç", url=f"https://t.me/{BOT_USERNAME}")]
+                ]),
+            )
+            await safe_edit(query, f"✅ Promokod kanala göndərildi: {OFFICIAL_CHANNEL_URL}",
+                            reply_markup=admin_back_kb())
+        except Exception as e:
+            log.error("Kanala göndərmə xətası: %s", e)
+            await safe_edit(
+                query,
+                "❌ Kanala göndərilmədi. Botun kanalda admin olduğundan əmin olun.",
+                reply_markup=admin_back_kb(),
+            )
+
+
+async def admin_ask_uses(query, hours: float):
+    rows = [[InlineKeyboardButton(str(n), callback_data=f"adm:uses:{n}") for n in USES_PRESETS]]
+    rows.append([InlineKeyboardButton("✍️ Özüm yazım", callback_data="adm:uses_custom")])
+    rows.append([InlineKeyboardButton("⬅️ Admin panel", callback_data="adm:menu")])
+    await safe_edit(
+        query,
+        f"⏳ Müddət: <b>{fmt_duration(hours)}</b>\n\n2️⃣ Promokod neçə nəfər istifadə edə bilər?",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
 
 
 async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    state, message = context.user_data.get("adm"), update.effective_message
+    if not is_admin(update.effective_user.id):
+        return
+    state = context.user_data.get("adm_state")
     if not state:
         return
-    action, unit = state
-    text = message.text.strip()
-    try:
-        if action == "del":
-            code = text.upper()
-            found = one("SELECT 1 FROM promocodes WHERE code=? AND used=0", (code,))
-            run("UPDATE promocodes SET used=1, uses_left=0 WHERE code=?", (code,))
-            reply = "✅ Kod ləğv edildi." if found else "❌ Aktiv kod tapılmadı."
-        elif action == "ref":
-            value = float(text.replace(",", "."))
-            if not 0 < value <= 720:
-                raise ValueError
-            run("INSERT OR REPLACE INTO settings VALUES('ref_hours', ?)", (str(value),))
-            reply = f"✅ 1 referal = {fmt(value)}"
-        else:
-            amount, uses = (int(x) for x in text.split())
-            hours = amount if unit == "h" else amount / 60
-            if not (0 < hours <= 720 and 0 < uses <= 10000):
-                raise ValueError
-            code = create_promo(0, hours, uses)  # 0 = hamı üçün kod
-            reply = f"✅ Kod: <code>{code}</code>\n⏳ {fmt(hours)}\n🎟 {uses} istifadə"
-            if action == "chan":
+    text = (update.message.text or "").strip()
+
+    if state == "create_dur":
+        hours = parse_duration(text)
+        if hours is None:
+            await update.message.reply_text("❌ Düzgün yazın. Nümunə: 30dq, 2s, 1.5s")
+            return
+        context.user_data["new_hours"] = hours
+        context.user_data.pop("adm_state", None)
+        rows = [[InlineKeyboardButton(str(n), callback_data=f"adm:uses:{n}") for n in USES_PRESETS]]
+        rows.append([InlineKeyboardButton("✍️ Özüm yazım", callback_data="adm:uses_custom")])
+        await update.message.reply_text(
+            f"⏳ Müddət: <b>{fmt_duration(hours)}</b>\n\n2️⃣ Promokod neçə nəfər istifadə edə bilər?",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    elif state == "create_uses":
+        hours = context.user_data.get("new_hours")
+        if hours is None:
+            context.user_data.pop("adm_state", None)
+            await update.message.reply_text("Sessiya bitdi, /admin ilə yenidən başlayın.")
+            return
+        if not text.isdigit() or not (1 <= int(text) <= 100000):
+            await update.message.reply_text("❌ 1 ilə 100000 arasında rəqəm yazın.")
+            return
+        await admin_finish_create(update.message, context, hours, int(text), via_query=False)
+
+    elif state == "ref_dur":
+        hours = parse_duration(text)
+        if hours is None:
+            await update.message.reply_text("❌ Düzgün yazın. Nümunə: 30dq, 1s, 2.5s")
+            return
+        set_setting("ref_hours", str(hours))
+        context.user_data.pop("adm_state", None)
+        await update.message.reply_text(
+            f"✅ Referal müddəti <b>{fmt_duration(hours)}</b> olaraq təyin edildi.",
+            parse_mode="HTML",
+            reply_markup=admin_back_kb(),
+        )
+
+
+# ---------------------------------------------------------------- Callback router
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data
+    if data == "main_menu":
+        await query.answer()
+        await safe_edit(
+            query,
+            "🤖 <b>OLD X SANDIQ BOT</b>\n\n"
+            "TikTok canlı yayım sandıq bildirişlərini qrupunuzda avtomatik paylaşan bot.",
+            reply_markup=main_menu_kb(),
+            parse_mode="HTML",
+        )
+        return
+    if data.startswith("adm:"):
+        await cb_admin(update, context)
+        return
+    if data == "referral":
+        await cb_referral(update, context)
+        return
+    if data == "my_promos":
+        await cb_my_promos(update, context)
+        return
+    if data == "merge_promos":
+        await cb_merge_promos(update, context)
+        return
+    if data == "my_groups":
+        await cb_my_groups(update, context)
+        return
+    if data == "my_stats":
+        await cb_my_stats(update, context)
+        return
+    if data == "rules":
+        await query.answer()
+        await safe_edit(
+            query,
+            "📜 <b>Qaydalar</b>\n\n"
+            "1. Şəxsi promokod yalnız sahibinə aiddir.\n"
+            "2. Ümumi promokod hər istifadəçi tərəfindən bir dəfə istifadə olunur.\n"
+            "3. Referal yalnız bir dəfə sayılır.\n"
+            "4. Aktivlik müddəti bitəndə qrup deaktiv olur.\n"
+            "5. Admin qaydaları dəyişə bilər.\n\n"
+            f"📢 Rəsmi kanal: {OFFICIAL_CHANNEL_URL}",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")]]),
+            disable_web_page_preview=True,
+        )
+        return
+    if data.startswith("promo_help:"):
+        await cb_promo_help(update, context)
+        return
+    if data.startswith("promo_use:"):
+        await cb_promo_use(update, context)
+        return
+    if data.startswith("group_status:"):
+        await cb_group_status(update, context)
+        return
+    if data.startswith("settings:"):
+        await cb_settings(update, context)
+        return
+    if data.startswith(("tog_box:", "tog_mor:")):
+        await cb_toggle(update, context)
+        return
+    await query.answer()
+
+
+# ---------------------------------------------------------------- Deaktivasiya watcher
+async def expiry_watcher():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            for g in deactivate_expired():
                 try:
-                    await context.bot.send_message(
-                        CHANNEL,
-                        f"🎁 <b>YENİ PROMOKOD</b>\n\n<code>/promo {code}</code>\n\n"
-                        f"⏳ {fmt(hours)}\n🎟 İstifadə sayı: {uses}", parse_mode="HTML")
-                    reply += "\n\n📢 Kanalda paylaşıldı."
-                except Exception as e:
-                    reply += f"\n\n❌ Kanala göndərilmədi: {html.escape(str(e))}"
-    except ValueError:
-        await message.reply_text("❌ Format səhvdir. Yenidən yazın.", reply_markup=admin_menu())
-     
+                    await bot.send_message(
+                        chat_id=g["chat_id"],
+                        text=(
+                            "⏳ <b>Aktivlik müddəti bitdi.</b>\n\n"
+                            "Yeni promokodla yenidən aktivləşdirin: <code>/promo KOD</code>\n"
+                            f"📢 Rəsmi kanal: {OFFICIAL_CHANNEL_URL}"
+                        ),
+                        parse_mode="HTML",
+                        disable_web_page_preview=True,
+                    )
+                except Exception:
+                    log.warning("Bitmə bildirişi göndərilmədi (%s)", g["chat_id"])
+        except Exception:
+            log.exception("Expiry watcher xətası")
+
+
+# ---------------------------------------------------------------- Health server
+async def handle_http(reader, writer):
+    try:
+        await reader.read(1024)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+        await writer.drain()
+    except Exception:
+        pass
+    finally:
+        writer.close()
+
+
+async def start_health_server():
+    port = int(os.getenv("PORT", "10000"))
+    await asyncio.start_server(handle_http, "0.0.0.0", port)
+    log.info("Health server port=%s", port)
+
+
+# ---------------------------------------------------------------- Main
+async def main():
+    global BOT_USERNAME
+    init_db()
+    await start_health_server()
+
+    tg_app = Application.builder().token(BOT_TOKEN).build()
+    tg_app.add_handler(CommandHandler("start", cmd_start))
+    tg_app.add_handler(CommandHandler("promo", cmd_promo))
+    tg_app.add_handler(CommandHandler("admin", cmd_admin))
+    tg_app.add_handler(CallbackQueryHandler(on_callback))
+    tg_app.add_handler(
+        ChatMemberHandler(handle_new_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
+    )
+    tg_app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, admin_text)
+    )
+    await tg_app.initialize()
+
+    me = await tg_app.bot.get_me()
+    if not BOT_USERNAME:
+        BOT_USERNAME = me.username
+    log.info("Bot: @%s", me.username)
+
+    await tg_app.bot.delete_webhook(drop_pending_updates=False)
+    await tg_app.start()
+    await tg_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+    log.info("Bot polling başladı")
+
+    await userbot.start()
+    await userbot.get_dialogs()
+    log.info("Userbot işləyir")
+
+    asyncio.create_task(expiry_watcher())
+
+    await userbot.run_until_disconnected()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        log.exception("Proqram dayandı")
+        sys.exit(1)
