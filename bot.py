@@ -1060,8 +1060,3 @@ if __name__ == "__main__":
     except Exception:
         log.exception("Proqram dayandı")
         sys.exit(1)
-
-
-Bu kodu resmi ele admin panel olsun admin pay saatig deqalig promokd yaratsın kanda https://t.me/oldxresmi 
-
-Başqa ne lazım olsa de burdagam
