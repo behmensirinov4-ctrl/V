@@ -1,11 +1,11 @@
 """
-OLD X SANDIQ BOT — Referal + Promokod + Müddətli Aktivləşdirmə (rəsmi versiya)
+OLD X SANDIQ BOT — Referal + Promokod + Müddətli Aktivləşdirmə + İki mənbə
 =============================================================================
 1 referal = promokod (müddəti admin təyin edir: dəqiqə və ya saat)
 Şəxsi promokod yalnız sahibinə aiddir, ümumi (admin) promokod hər kəs üçündür
 Promokodlar birləşdirilə bilər
 Müddət bitəndə qrup deaktiv olur
-Rəsmi kanal: https://t.me/oldxresmi
+İki mənbə qrupu dəstəklənir: SOURCE_CHAT_ID və EXTRA_SOURCE_ID
 """
 
 import asyncio
@@ -63,6 +63,7 @@ API_HASH = require_env("API_HASH")
 SESSION_STRING = require_env("SESSION_STRING")
 BOT_TOKEN = require_env("BOT_TOKEN")
 SOURCE = parse_chat(require_env("SOURCE_CHAT_ID"))
+EXTRA_SOURCE = parse_chat(os.getenv("EXTRA_SOURCE_ID", "0") or "0")
 ADMIN_ID = int(require_env("ADMIN_ID"))
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 FOUNDER_TAG = os.getenv("FOUNDER_TAG", "@Oldx555")
@@ -70,17 +71,22 @@ OFFICIAL_CHANNEL_URL = os.getenv("OFFICIAL_CHANNEL_URL", "https://t.me/oldxresmi
 OFFICIAL_CHANNEL_CHAT = "@" + OFFICIAL_CHANNEL_URL.rstrip("/").split("/")[-1]
 REQUIRE_SUB = os.getenv("REQUIRE_SUB", "1").strip() not in ("0", "false", "no")
 WARN_MINUTES = int(os.getenv("WARN_MINUTES", "10"))
-REF_HOURS = float(os.getenv("REF_HOURS", "1"))        # 1 referal = neçə saat (0.5 = 30 dəq)
+REF_HOURS = float(os.getenv("REF_HOURS", "1"))
 
 ADMIN_IDS = {ADMIN_ID} | {
     int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.lstrip("-").isdigit()
 }
+
+SOURCES = [SOURCE]
+if EXTRA_SOURCE:
+    SOURCES.append(EXTRA_SOURCE)
 
 userbot = TelegramClient(
     StringSession(SESSION_STRING), API_ID, API_HASH,
     connection_retries=None, retry_delay=5, auto_reconnect=True
 )
 bot = Bot(token=BOT_TOKEN)
+
 
 # ---------------------------------------------------------------- Müddət köməkçiləri
 def fmt_duration(hours: float) -> str:
@@ -99,7 +105,6 @@ _HOUR_UNITS = {"", "h", "s", "sa", "saat", "hour"}
 
 
 def parse_duration(text: str):
-    """'30', '30dq', '90m', '2s', '1.5 saat' -> saat (float). Yanlışdırsa None."""
     m = _DUR_RE.match(text or "")
     if not m:
         return None
@@ -292,7 +297,6 @@ def generate_code() -> str:
 
 
 def create_promo(owner_id: int, hours: float, uses: int = 1) -> str:
-    """owner_id=0 -> ümumi promokod (admin yaradır, hər kəs istifadə edə bilər)."""
     with _db_lock:
         while True:
             code = generate_code()
@@ -394,7 +398,6 @@ def deactivate_group(chat_id):
 
 
 def deactivate_expired():
-    """Müddəti bitən qrupları deaktiv edir və onların siyahısını qaytarır."""
     now = datetime.now().isoformat(timespec="seconds")
     with _db_lock:
         rows = _db.execute(
@@ -566,16 +569,17 @@ async def send_post(chat_id, text: str, url: str):
     })
 
 
-# ---------------------------------------------------------------- Userbot
+# ---------------------------------------------------------------- Userbot (iki mənbə)
 in_progress = set()
 
 
-async def process_source_message(msg_id: int):
-    if msg_id in in_progress:
+async def process_source_message(msg_id: int, chat_id: int):
+    key = (chat_id, msg_id)
+    if key in in_progress:
         return
-    in_progress.add(msg_id)
+    in_progress.add(key)
     try:
-        message = await userbot.get_messages(SOURCE, ids=msg_id)
+        message = await userbot.get_messages(chat_id, ids=msg_id)
         if message is None:
             return
         data = parse_message(message.raw_text or "")
@@ -598,21 +602,22 @@ async def process_source_message(msg_id: int):
                 sent += 1
             except Exception as e:
                 log.error("Xəta (%s): %s", g["chat_id"], e)
-        log.info("Göndərildi: @%s → %s qrup", data["username"], sent)
+        log.info("Göndərildi [%s]: @%s → %s qrup", chat_id, data["username"], sent)
     except Exception:
-        log.exception("Xəta (id=%s)", msg_id)
+        log.exception("Xəta (id=%s, chat=%s)", msg_id, chat_id)
     finally:
-        in_progress.discard(msg_id)
+        in_progress.discard(key)
 
 
-@userbot.on(events.NewMessage(chats=SOURCE))
+@userbot.on(events.NewMessage(chats=SOURCES))
 async def on_source_new(event):
-    asyncio.create_task(process_source_message(event.message.id))
+    log.info("Mənbədə yeni mesaj: chat=%s id=%s", event.chat_id, event.message.id)
+    asyncio.create_task(process_source_message(event.message.id, event.chat_id))
 
 
-@userbot.on(events.MessageEdited(chats=SOURCE))
+@userbot.on(events.MessageEdited(chats=SOURCES))
 async def on_source_edit(event):
-    asyncio.create_task(process_source_message(event.message.id))
+    asyncio.create_task(process_source_message(event.message.id, event.chat_id))
 
 
 # ---------------------------------------------------------------- Ümumi köməkçilər
@@ -629,14 +634,13 @@ def is_admin(user_id: int) -> bool:
 
 
 async def is_member(user_id: int) -> bool:
-    """Rəsmi kanala abunəlik. Bot kanalda admin deyilsə, istifadəçi bloklanmır."""
     if not REQUIRE_SUB or is_admin(user_id):
         return True
     try:
         m = await bot.get_chat_member(chat_id=OFFICIAL_CHANNEL_CHAT, user_id=user_id)
         return m.status not in ("left", "kicked")
     except Exception as e:
-        log.warning("Abunəlik yoxlanışı alınmadı (bot kanalda admin olmalıdır): %s", e)
+        log.warning("Abunəlik yoxlanışı alınmadı: %s", e)
         return True
 
 
@@ -822,8 +826,7 @@ async def cb_my_promos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not promos:
         await safe_edit(
             query,
-            "🎁 Sizin hələ promokodunuz yoxdur.\n\n"
-            "Referal gətirərək promokod qazanın.",
+            "🎁 Sizin hələ promokodunuz yoxdur.\n\nReferal gətirərək promokod qazanın.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("👥 Referal gətir", callback_data="referral")],
                 [InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")],
@@ -920,8 +923,7 @@ async def cb_my_groups(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not groups:
         await safe_edit(
             query,
-            "🤖 Sizin hələ qrupunuz yoxdur.\n\n"
-            "Botu qrupunuza əlavə edin.",
+            "🤖 Sizin hələ qrupunuz yoxdur.\n\nBotu qrupunuza əlavə edin.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("➕ Botu qrupa əlavə et", url=f"https://t.me/{BOT_USERNAME}?startgroup=true")],
                 [InlineKeyboardButton("⬅️ Ana menyu", callback_data="main_menu")],
@@ -1131,7 +1133,6 @@ async def admin_finish_create(update_obj, context, hours: float, uses: int, via_
         await safe_edit(update_obj, text, parse_mode="HTML", reply_markup=kb)
     else:
         await update_obj.reply_text(text, parse_mode="HTML", reply_markup=kb)
-
 
 
 def leaders_text() -> str:
@@ -1805,7 +1806,7 @@ async def main():
 
     await userbot.start()
     await userbot.get_dialogs()
-    log.info("Userbot işləyir")
+    log.info("Userbot işləyir. Mənbələr: %s", SOURCES)
 
     asyncio.create_task(expiry_watcher())
 
