@@ -1,22 +1,10 @@
 """
-OLD X SANDIQ BOT
-================
-1) Userbot (Telethon, SESSION_STRING) mənbə kanalı izləyir.
-2) BOX və ya MOR~ÇANTA olan mesaj gələndə məlumatları regex ilə çıxarır,
-   "Yayına Git" düyməsinin linkini 20 saniyəyə qədər gözləyir, SQLite-a yazır.
-3) Bot (BOT_TOKEN) hədəf kanallara 🔗 CANLI YAYIMA KEÇ düyməsi ilə göndərir:
-   BOX -> BOX_CHAT_ID (SANDIQ AZ), MOR -> MOR_CHAT_ID (MOR SANDIQ AZ).
-4) Eyni istifadəçi + eyni dəyər təkrar gələndə göndərilmir.
-5) Admin menyusu (/start): bazadan son 20 paylaşım, yenidən paylaş / sil.
-6) Test: "123" yazanda hər iki kanala test mesajı gedir (yalnız admin).
-
-Environment dəyişənləri (məcburi):
-  API_ID, API_HASH, SESSION_STRING, BOT_TOKEN,
-  SOURCE_CHAT_ID, BOX_CHAT_ID, MOR_CHAT_ID, ADMIN_ID
-İstəyə bağlı:
-  DB_PATH (standart sandiq.db), BUTTON_WAIT_SECONDS (20),
-  BUTTON_LABEL ("🔗 CANLI YAYIMA KEÇ"), FOUNDER_TAG ("@Oldx555"),
-  TEST_ANYONE (1 olsa "123" hər kəs üçün işləyir), PORT (Render üçün)
+OLD X SANDIQ BOT — Referal Sistemi + Test Rejimi + Userbot
+==========================================================
+- 5 referal → qrup aktivləşir
+- Test rejimi: ilk 5 dəqiqə referalsız işləyir
+- Mənbədən BOX/MOR oxuyur, aktiv qruplara göndərir
+- SQLite bazası: qruplar, referallar, paylaşımlar
 """
 
 import asyncio
@@ -28,13 +16,16 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
 from telethon import Button, TelegramClient, events
 from telethon.sessions import StringSession
+from telegram import Bot, InlineKeyboardMarkup, InlineKeyboardButton, Update
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
-# ------------------------------------------------------------------ Log
+# ---------------------------------------------------------------- Log
 logging.basicConfig(
     stream=sys.stdout,
     level=logging.INFO,
@@ -43,11 +34,11 @@ logging.basicConfig(
 log = logging.getLogger("sandiq")
 
 
-# ------------------------------------------------------------------ Ayarlar
+# ---------------------------------------------------------------- Ayarlar
 def require_env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
-        log.error("Environment dəyişəni boşdur və ya yoxdur: %s", name)
+        log.error("Environment dəyişəni yoxdur: %s", name)
         sys.exit(1)
     return value
 
@@ -65,98 +56,138 @@ API_HASH = require_env("API_HASH")
 SESSION_STRING = require_env("SESSION_STRING")
 BOT_TOKEN = require_env("BOT_TOKEN")
 SOURCE = parse_chat(require_env("SOURCE_CHAT_ID"))
-BOX_CHAT = parse_chat(require_env("BOX_CHAT_ID"))
-MOR_CHAT = parse_chat(require_env("MOR_CHAT_ID"))
 ADMIN_ID = int(require_env("ADMIN_ID"))
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip()
+DEFAULT_REF_LIMIT = int(os.getenv("DEFAULT_REF_LIMIT", "5"))
+TEST_MINUTES = int(os.getenv("TEST_MINUTES", "5"))
+START_TIME = time.time()
 
+userbot = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, connection_retries=None, retry_delay=5, auto_reconnect=True)
+bot = Bot(token=BOT_TOKEN)
+
+# ---------------------------------------------------------------- SQLite
 DB_PATH = os.getenv("DB_PATH", "sandiq.db")
-BUTTON_WAIT_SECONDS = float(os.getenv("BUTTON_WAIT_SECONDS", "20"))
-BUTTON_LABEL = os.getenv("BUTTON_LABEL", "🔗 CANLI YAYIMA KEÇ")
-FOUNDER_TAG = os.getenv("FOUNDER_TAG", "@Oldx555")
-TEST_ANYONE = os.getenv("TEST_ANYONE", "0") == "1"
-POLL_INTERVAL = 1.5
-
-try:
-    _session = StringSession(SESSION_STRING)
-except Exception:
-    log.error("SESSION_STRING yanlışdır. Yeni sessiya sətri yaradıb yeniləyin.")
-    sys.exit(1)
-
-userbot = TelegramClient(_session, API_ID, API_HASH, connection_retries=None, retry_delay=5, auto_reconnect=True)
-bot = TelegramClient(StringSession(), API_ID, API_HASH, connection_retries=None, retry_delay=5, auto_reconnect=True)
-
-
-# ------------------------------------------------------------------ Baza (SQLite)
 _db_lock = threading.Lock()
 _db = sqlite3.connect(DB_PATH, check_same_thread=False)
 _db.row_factory = sqlite3.Row
-with _db_lock:
-    _db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS posts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            kind TEXT NOT NULL,              -- 'box' və ya 'mor'
-            username TEXT NOT NULL,
-            value TEXT NOT NULL,             -- məsələn 20/16
-            ratio TEXT,
-            viewers TEXT,
-            chance TEXT,
-            url TEXT,
-            source_msg_id INTEGER,
-            chat_id TEXT,
-            sent_msg_id INTEGER,
-            deleted INTEGER DEFAULT 0,
-            created_at TEXT DEFAULT (datetime('now')),
-            UNIQUE(kind, username, value)
+
+
+def init_db():
+    with _db_lock:
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id TEXT UNIQUE NOT NULL,
+                title TEXT,
+                owner_id INTEGER,
+                activated INTEGER DEFAULT 0,
+                box_enabled INTEGER DEFAULT 1,
+                mor_enabled INTEGER DEFAULT 1,
+                ref_code TEXT UNIQUE,
+                created_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS referrals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ref_code TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                confirmed INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT (datetime('now')),
+                UNIQUE(ref_code, user_id)
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                username TEXT NOT NULL,
+                value TEXT NOT NULL,
+                ratio TEXT,
+                viewers TEXT,
+                chance TEXT,
+                url TEXT,
+                created_at TEXT DEFAULT (datetime('now')),
+                UNIQUE(kind, username, value)
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        _db.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('ref_limit', ?)", (str(DEFAULT_REF_LIMIT),))
+        _db.commit()
+
+
+def get_setting(key: str) -> str:
+    with _db_lock:
+        row = _db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else ""
+
+
+def get_group(chat_id: str):
+    with _db_lock:
+        return _db.execute("SELECT * FROM groups WHERE chat_id=?", (str(chat_id),)).fetchone()
+
+
+def get_group_by_code(code: str):
+    with _db_lock:
+        return _db.execute("SELECT * FROM groups WHERE ref_code=?", (code,)).fetchone()
+
+
+def create_group(chat_id: str, title: str, owner_id: int):
+    code = f"ref_{chat_id}_{owner_id}"
+    with _db_lock:
+        _db.execute(
+            "INSERT OR IGNORE INTO groups(chat_id, title, owner_id, ref_code) VALUES(?, ?, ?, ?)",
+            (str(chat_id), title, owner_id, code),
         )
-        """
-    )
-    _db.commit()
+        _db.commit()
+    return get_group(chat_id)
 
 
-def db_reserve(data: dict):
-    """Yeni qeyd yaradır. Dublikatdırsa None qaytarır."""
+def activate_group(chat_id: str):
+    with _db_lock:
+        _db.execute("UPDATE groups SET activated=1 WHERE chat_id=?", (str(chat_id),))
+        _db.commit()
+
+
+def add_referral(ref_code: str, user_id: int) -> bool:
     with _db_lock:
         cur = _db.execute(
-            """INSERT OR IGNORE INTO posts
-               (kind, username, value, ratio, viewers, chance, url, source_msg_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (data["kind"], data["username"], data["value"], data["ratio"],
-             data["viewers"], data["chance"], data["url"], data["source_msg_id"]),
+            "INSERT OR IGNORE INTO referrals(ref_code, user_id) VALUES(?, ?)",
+            (ref_code, user_id),
         )
         _db.commit()
-        return cur.lastrowid if cur.rowcount else None
+        return cur.rowcount > 0
 
 
-def db_release(post_id: int):
+def count_confirmed_referrals(ref_code: str) -> int:
     with _db_lock:
-        _db.execute("DELETE FROM posts WHERE id = ?", (post_id,))
-        _db.commit()
+        row = _db.execute(
+            "SELECT COUNT(*) as cnt FROM referrals WHERE ref_code=?",
+            (ref_code,),
+        ).fetchone()
+        return row["cnt"] if row else 0
 
 
-def db_set_sent(post_id: int, chat_id, msg_id):
+def get_all_groups():
     with _db_lock:
-        _db.execute("UPDATE posts SET chat_id = ?, sent_msg_id = ? WHERE id = ?", (str(chat_id), msg_id, post_id))
-        _db.commit()
+        return _db.execute("SELECT * FROM groups ORDER BY id DESC").fetchall()
 
 
-def db_get(post_id: int):
+def get_active_groups():
     with _db_lock:
-        return _db.execute("SELECT * FROM posts WHERE id = ? AND deleted = 0", (post_id,)).fetchone()
+        return _db.execute("SELECT * FROM groups WHERE activated=1").fetchall()
 
 
-def db_last(limit: int = 20):
-    with _db_lock:
-        return _db.execute("SELECT * FROM posts WHERE deleted = 0 ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+def is_referral_required() -> bool:
+    return (time.time() - START_TIME) > TEST_MINUTES * 60
 
 
-def db_soft_delete(post_id: int):
-    with _db_lock:
-        _db.execute("UPDATE posts SET deleted = 1 WHERE id = ?", (post_id,))
-        _db.commit()
-
-
-# ------------------------------------------------------------------ Mesajın təhlili
+# ---------------------------------------------------------------- Mesaj təhlili
 RE_USER = re.compile(r"TT[\s\-]*ID\s*:\s*@?([\w.\-]+)", re.IGNORECASE)
 RE_BOX = re.compile(r"BOX\s*:\s*(\d+\s*/\s*\d+)", re.IGNORECASE)
 RE_MOR = re.compile(r"MOR\s*~?\s*[ÇC]ANTA\s*:\s*(\d+\s*/\s*\d+)", re.IGNORECASE)
@@ -166,7 +197,6 @@ RE_CHANCE = re.compile(r"[ŞS]ANS\s*:\s*%?\s*(\d+)", re.IGNORECASE)
 
 
 def parse_message(text: str):
-    """BOX və ya MOR~ÇANTA varsa məlumatları qaytarır, yoxdursa None."""
     if not text:
         return None
     user = RE_USER.search(text)
@@ -200,53 +230,27 @@ def extract_url(message):
     return None
 
 
-async def wait_for_url(msg_id: int):
-    """Düymə linkini 20 saniyəyə qədər gözləyir."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + BUTTON_WAIT_SECONDS
-    message = None
-    while True:
-        message = await userbot.get_messages(SOURCE, ids=msg_id)
-        if message is None:
-            return None, None
-        url = extract_url(message)
-        if url:
-            return message, url
-        if loop.time() >= deadline:
-            return message, None
-        await asyncio.sleep(POLL_INTERVAL)
-
-
-# ------------------------------------------------------------------ Mesajın görünüşü
-def build_post_text(p) -> str:
+def build_post_text(data: dict, kind: str) -> str:
     e = lambda v: html.escape(str(v))
-    value_line = (
-        f"📦 Sandıq: <b>{e(p['value'])}</b>" if p["kind"] == "box"
-        else f"🟣 Mor çanta: <b>{e(p['value'])}</b>"
-    )
+    value_line = f"📦 Sandıq: <b>{e(data['value'])}</b>" if kind == "box" else f"🟣 Mor çanta: <b>{e(data['value'])}</b>"
     return (
         "🎁 <b>TİKTOK CANLI YAYIM MÜKAFATI</b>\n\n"
-        f"👤 İstifadəçi: @{e(p['username'])}\n"
+        f"👤 İstifadəçi: @{e(data['username'])}\n"
         f"{value_line}\n"
-        f"📊 Qazanma əmsalı: {e(p['ratio'])}\n"
-        f"👁 İzləyici sayı: {e(p['viewers'])}\n"
-        f"🎯 Qazanma ehtimalı: %{e(p['chance'])}\n\n"
+        f"📊 Qazanma əmsalı: {e(data['ratio'])}\n"
+        f"👁 İzləyici sayı: {e(data['viewers'])}\n"
+        f"🎯 Qazanma ehtimalı: %{e(data['chance'])}\n\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         "📢 Mükafatdan yararlanmaq üçün canlı yayıma keçid edin.\n\n"
-        f"👑 Layihənin qurucusu: {e(FOUNDER_TAG)}"
+        f"👑 Layihənin qurucusu: @Oldx555"
     )
 
 
-def target_chat(kind: str):
-    return BOX_CHAT if kind == "box" else MOR_CHAT
+def build_markup(url: str) -> dict:
+    return {"inline_keyboard": [[{"text": "🔗 CANLI YAYIMA KEÇ", "url": url}]]}
 
 
-def live_url(p) -> str:
-    return p["url"] or f"https://www.tiktok.com/@{p['username']}/live"
-
-
-# ------------------------------------------------------------------ Bot API (HTTP)
-# Kanala göndərmə və silmə birbaşa Bot API ilə edilir (kanal ID ilə ən etibarlı yol).
+# ---------------------------------------------------------------- Bot API
 def _bot_api_sync(method: str, payload: dict):
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
@@ -269,23 +273,16 @@ async def bot_api(method: str, payload: dict):
 
 
 async def send_post(chat_id, text: str, url: str):
-    for attempt in range(1, 4):
-        try:
-            return await bot_api("sendMessage", {
-                "chat_id": chat_id,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-                "reply_markup": {"inline_keyboard": [[{"text": BUTTON_LABEL, "url": url}]]},
-            })
-        except Exception:
-            log.exception("Kanala göndərmə xətası (cəhd %s/3), chat=%s", attempt, chat_id)
-            if attempt == 3:
-                raise
-            await asyncio.sleep(3 * attempt)
+    return await bot_api("sendMessage", {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "reply_markup": build_markup(url),
+    })
 
 
-# ------------------------------------------------------------------ Userbot: mənbədən oxu və göndər
+# ---------------------------------------------------------------- Userbot: mənbədən oxu
 in_progress = set()
 
 
@@ -297,33 +294,39 @@ async def process_source_message(msg_id: int):
         message = await userbot.get_messages(SOURCE, ids=msg_id)
         if message is None:
             return
-        # Mesaj BOX/MOR deyilsə, boş yerə gözləməyək
-        if not parse_message(message.raw_text or ""):
-            return
-        message, url = await wait_for_url(msg_id)
-        if message is None:
-            return
         data = parse_message(message.raw_text or "")
         if not data:
             return
+        url = extract_url(message) or f"https://www.tiktok.com/@{data['username']}/live"
         data["url"] = url
         data["source_msg_id"] = msg_id
-        if not url:
-            log.warning("Düymə linki tapılmadı, TikTok profil linki istifadə olunur (id=%s)", msg_id)
 
-        post_id = db_reserve(data)
-        if post_id is None:
-            log.info("Dublikat, göndərilmədi: %s %s %s", data["kind"], data["username"], data["value"])
+        # Hansı qruplara göndəriləcək?
+        if is_referral_required():
+            groups = get_active_groups()
+            log.info("Referal rejimi: %s aktiv qrup", len(groups))
+        else:
+            groups = get_all_groups()
+            log.info("TEST rejimi: %s qrup (referal tələb olunmur)", len(groups))
+
+        if not groups:
+            log.info("Qrup yoxdur, göndərilmədi")
             return
-        try:
-            chat = target_chat(data["kind"])
-            row = db_get(post_id)
-            sent = await send_post(chat, build_post_text(row), live_url(row))
-            db_set_sent(post_id, chat, sent["message_id"])
-            log.info("Göndərildi: %s @%s %s -> %s", data["kind"], data["username"], data["value"], chat)
-        except Exception:
-            db_release(post_id)   # göndərilməyibsə, sonra yenidən cəhd olunsun
-            raise
+
+        text = build_post_text(data, data["kind"])
+        sent_count = 0
+        for g in groups:
+            if data["kind"] == "box" and not g["box_enabled"]:
+                continue
+            if data["kind"] == "mor" and not g["mor_enabled"]:
+                continue
+            try:
+                await send_post(g["chat_id"], text, url)
+                sent_count += 1
+            except Exception as e:
+                log.error("Xəta (%s): %s", g["chat_id"], e)
+
+        log.info("Göndərildi: @%s → %s qrup", data["username"], sent_count)
     except Exception:
         log.exception("Mesaj işlənərkən xəta (id=%s)", msg_id)
     finally:
@@ -341,117 +344,125 @@ async def on_source_edit(event):
     asyncio.create_task(process_source_message(event.message.id))
 
 
-# ------------------------------------------------------------------ Bot: admin menyusu və test
-def is_admin(user_id) -> bool:
-    return user_id == ADMIN_ID
-
-
-def menu_buttons():
-    return [[Button.inline("📚 Bazadan paylaş", b"list")]]
-
-
-@bot.on(events.NewMessage(pattern=r"^/start"))
-async def bot_start(event):
-    if not event.is_private:
+# ---------------------------------------------------------------- Bot: qrup əlavə edilməsi
+async def handle_new_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bot qrupa əlavə ediləndə."""
+    chat = update.effective_chat
+    if chat.type not in ("group", "supergroup"):
         return
-    if not is_admin(event.sender_id):
-        await event.respond("Bu bot yalnız admin üçündür.")
-        return
-    await event.respond("🛠 <b>Admin menyusu</b>", buttons=menu_buttons(), parse_mode="html")
+    g = get_group(chat.id)
+    if not g:
+        g = create_group(chat.id, chat.title or "", update.effective_user.id)
+        log.info("Yeni qrup qeydiyyat: %s (%s)", chat.title, chat.id)
+        await send_welcome(chat.id)
 
 
-@bot.on(events.CallbackQuery())
-async def bot_callbacks(event):
-    if not is_admin(event.sender_id):
-        await event.answer("İcazə yoxdur.", alert=True)
-        return
-    data = event.data.decode()
+async def send_welcome(chat_id: str):
+    limit = get_setting("ref_limit") or "5"
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Referal linkimi əldə et", callback_data=f"ref_link:{chat_id}")],
+        [InlineKeyboardButton("📊 Referal vəziyyətim", callback_data=f"ref_status:{chat_id}")],
+    ])
+    text = (
+        "🤖 <b>OLD X SANDIQ BOT</b>\n\n"
+        "Xoş gəlmisiniz!\n\n"
+        "TikTok canlı yayım sandıqlarını artıq öz Telegram qrupunuzda avtomatik paylaşa bilərsiniz.\n\n"
+        "🔒 Qrupunuz hazırda aktiv deyil.\n\n"
+        f"Botu aktivləşdirmək üçün cəmi {limit} nəfər dəvət etməyiniz kifayətdir.\n\n"
+        f"👥 Referal: 0/{limit}\n"
+        "📌 Status: Aktivləşmə gözləyir\n\n"
+        f"🎁 {limit} referal gətir — öz sandıq botun olsun!"
+    )
     try:
-        if data == "menu":
-            await event.edit("🛠 <b>Admin menyusu</b>", buttons=menu_buttons(), parse_mode="html")
+        await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        log.error("Welcome xətası: %s", e)
 
-        elif data == "list":
-            rows = db_last(20)
-            if not rows:
-                await event.edit("Baza boşdur.", buttons=[[Button.inline("⬅️ Geri", b"menu")]])
-                return
-            buttons = []
-            for r in rows:
-                icon = "📦" if r["kind"] == "box" else "🟣"
-                buttons.append([Button.inline(f"{icon} @{r['username']} {r['value']}", f"p:{r['id']}".encode())])
-            buttons.append([Button.inline("⬅️ Geri", b"menu")])
-            await event.edit("📚 <b>Son 20 paylaşım</b>\nBirini seçin:", buttons=buttons, parse_mode="html")
 
-        elif data.startswith("p:"):
-            row = db_get(int(data[2:]))
-            if not row:
-                await event.answer("Tapılmadı.", alert=True)
-                return
-            buttons = [
-                [Button.inline("♻️ Yenidən paylaş", f"re:{row['id']}".encode()),
-                 Button.inline("🗑 Sil", f"del:{row['id']}".encode())],
-                [Button.inline("⬅️ Siyahı", b"list")],
-            ]
-            await event.edit(build_post_text(row), buttons=buttons, parse_mode="html", link_preview=False)
-
-        elif data.startswith("re:"):
-            row = db_get(int(data[3:]))
-            if not row:
-                await event.answer("Tapılmadı.", alert=True)
-                return
-            sent = await send_post(target_chat(row["kind"]), build_post_text(row), live_url(row))
-            db_set_sent(row["id"], target_chat(row["kind"]), sent["message_id"])
-            await event.answer("✅ Yenidən paylaşıldı.", alert=True)
-
-        elif data.startswith("del:"):
-            row = db_get(int(data[4:]))
-            if not row:
-                await event.answer("Tapılmadı.", alert=True)
-                return
-            if row["chat_id"] and row["sent_msg_id"]:
+# ---------------------------------------------------------------- Bot: /start
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args
+    user_id = update.effective_user.id
+    if args and args[0].startswith("ref_"):
+        ref_code = args[0]
+        g = get_group_by_code(ref_code)
+        if g and g["owner_id"] != user_id:
+            if add_referral(ref_code, user_id):
+                count = count_confirmed_referrals(ref_code)
+                limit = int(get_setting("ref_limit") or "5")
+                log.info("Referal: %s → %s (%s/%s)", user_id, ref_code, count, limit)
                 try:
-                    await bot_api("deleteMessage", {"chat_id": row["chat_id"], "message_id": row["sent_msg_id"]})
+                    await bot.send_message(
+                        chat_id=g["owner_id"],
+                        text=f"🎉 Yeni referal!\n\n👥 Referal: {count}/{limit}"
+                    )
                 except Exception:
-                    log.warning("Kanaldakı mesaj silinə bilmədi (id=%s)", row["id"])
-            db_soft_delete(row["id"])
-            await event.answer("🗑 Silindi.", alert=True)
-            rows = db_last(20)
-            buttons = [[Button.inline(f"{'📦' if r['kind']=='box' else '🟣'} @{r['username']} {r['value']}",
-                                      f"p:{r['id']}".encode())] for r in rows]
-            buttons.append([Button.inline("⬅️ Geri", b"menu")])
-            await event.edit("📚 <b>Son 20 paylaşım</b>\nBirini seçin:", buttons=buttons, parse_mode="html")
+                    pass
+                if count >= limit and not g["activated"]:
+                    activate_group(g["chat_id"])
+                    try:
+                        await bot.send_message(
+                            chat_id=g["owner_id"],
+                            text="🎊 Təbriklər! Qrupunuz aktivləşdirildi."
+                        )
+                    except Exception:
+                        pass
+    if update.effective_chat.type == "private":
+        await update.message.reply_text(
+            "🤖 OLD X SANDIQ BOT\n\n"
+            "Botu qrupunuza əlavə edin və 5 referal gətirin — qrupunuz aktivləşsin!"
+        )
+
+
+# ---------------------------------------------------------------- Bot: callbacks
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    if data.startswith("ref_link:"):
+        chat_id = data.split(":", 1)[1]
+        g = get_group(chat_id)
+        if not g:
+            await query.edit_message_text("Qrup tapılmadı.")
+            return
+        link = f"https://t.me/{BOT_USERNAME}?start={g['ref_code']}"
+        await query.edit_message_text(
+            f"🔗 Sizin xüsusi referal linkiniz:\n\n{link}\n\n"
+            "Bu linki dostlarınızla paylaşın."
+        )
+    elif data.startswith("ref_status:"):
+        chat_id = data.split(":", 1)[1]
+        g = get_group(chat_id)
+        if not g:
+            await query.edit_message_text("Qrup tapılmadı.")
+            return
+        count = count_confirmed_referrals(g["ref_code"])
+        limit = int(get_setting("ref_limit") or "5")
+        await query.edit_message_text(
+            f"📊 Referal vəziyyəti\n\n"
+            f"👥 Referal: {count}/{limit}\n"
+            f"📌 Status: {'✅ Aktiv' if g['activated'] else '⏳ Gözlənilir'}"
+        )
+
+
+# ---------------------------------------------------------------- Test rejimi watcher
+async def test_mode_watcher():
+    await asyncio.sleep(TEST_MINUTES * 60)
+    log.info("⏰ Test rejimi bitdi. Referal sistemi aktivləşdi.")
+    try:
+        await bot.send_message(
+            chat_id=ADMIN_ID,
+            text=f"⏰ Test rejimi bitdi ({TEST_MINUTES} dəqiqə).\nArtıq yalnız aktiv qruplara mesaj göndərilir."
+        )
     except Exception:
-        log.exception("Admin menyusunda xəta: %s", data)
-        try:
-            await event.answer("Xəta baş verdi, loglara baxın.", alert=True)
-        except Exception:
-            pass
+        pass
 
 
-@bot.on(events.NewMessage(pattern=r"^\s*123\s*$"))
-async def bot_test(event):
-    if not (TEST_ANYONE or is_admin(event.sender_id)):
-        return
-    sample = {
-        "username": "test_user", "ratio": "1.00x", "viewers": "123", "chance": "100",
-    }
-    results = []
-    for kind, chat, value in (("box", BOX_CHAT, "20/16"), ("mor", MOR_CHAT, "100/100")):
-        p = dict(sample, kind=kind, value=value, url="https://www.tiktok.com/")
-        try:
-            await send_post(chat, "🧪 <b>TEST</b>\n\n" + build_post_text(p), p["url"])
-            results.append(f"✅ {kind.upper()} kanalı")
-        except Exception as e:
-            results.append(f"❌ {kind.upper()} kanalı: {e}")
-    await event.respond("\n".join(results))
-
-
-# ------------------------------------------------------------------ Render sağlamlıq serveri
+# ---------------------------------------------------------------- Health server
 async def handle_http(reader, writer):
     try:
         await reader.read(1024)
-        body = b"OK"
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n" + body)
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
         await writer.drain()
     except Exception:
         pass
@@ -462,30 +473,32 @@ async def handle_http(reader, writer):
 async def start_health_server():
     port = int(os.getenv("PORT", "10000"))
     await asyncio.start_server(handle_http, "0.0.0.0", port)
-    log.info("Sağlamlıq serveri işə düşdü, port=%s", port)
+    log.info("Health server port=%s", port)
 
 
-# ------------------------------------------------------------------ Başlatma
+# ---------------------------------------------------------------- Main
 async def main():
+    init_db()
     await start_health_server()
 
+    # Telegram Bot
+    tg_app = Application.builder().token(BOT_TOKEN).build()
+    tg_app.add_handler(CommandHandler("start", cmd_start))
+    tg_app.add_handler(CallbackQueryHandler(on_callback))
+    await tg_app.initialize()
+    await tg_app.start()
+    await tg_app.updater.start_polling()
+    log.info("Bot polling başladı")
+
+    # Userbot
     await userbot.start()
-    me = await userbot.get_me()
-    log.info("Userbot daxil oldu: %s (id=%s)", me.first_name, me.id)
-    await userbot.get_dialogs()
-    try:
-        src = await userbot.get_entity(SOURCE)
-        log.info("Mənbə kanal: %s", getattr(src, "title", SOURCE))
-    except Exception:
-        log.exception("Mənbə kanal tapılmadı. Hesabın kanalda üzv olduğunu və SOURCE_CHAT_ID-ni yoxlayın.")
-        sys.exit(1)
+    log.info("Userbot işləyir")
 
-    await bot.start(bot_token=BOT_TOKEN)
-    bme = await bot.get_me()
-    log.info("Bot daxil oldu: @%s", bme.username)
+    # Test rejimi watcher
+    asyncio.create_task(test_mode_watcher())
 
-    log.info("Sistem işləyir. Mənbə izlənilir...")
-    await asyncio.gather(userbot.run_until_disconnected(), bot.run_until_disconnected())
+    log.info("TEST rejimi: %s dəqiqə referalsız işləyəcək", TEST_MINUTES)
+    await userbot.run_until_disconnected()
 
 
 if __name__ == "__main__":
@@ -494,5 +507,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     except Exception:
-        log.exception("Proqram xəta ilə dayandı")
+        log.exception("Proqram dayandı")
         sys.exit(1)
