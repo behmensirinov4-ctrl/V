@@ -1,5 +1,6 @@
 """
 OLD X SANDIQ BOT — Referal Sistemi + Test Rejimi + Userbot
+(düzəldilmiş versiya)
 ==========================================================
 """
 
@@ -29,6 +30,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("sandiq")
 
 
@@ -341,20 +343,32 @@ async def on_source_edit(event):
 
 # ---------------------------------------------------------------- Qrup əlavə edilməsi
 async def handle_new_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    if chat.type not in ("group", "supergroup"):
-        return
     member = update.my_chat_member
-    if not member or member.new_chat_member.status not in ("member", "administrator"):
+    chat = update.effective_chat
+    log.info(
+        "my_chat_member gəldi: chat=%s (%s) tip=%s köhnə=%s yeni=%s",
+        chat.title if chat else None, chat.id if chat else None,
+        chat.type if chat else None,
+        member.old_chat_member.status if member else None,
+        member.new_chat_member.status if member else None,
+    )
+    if not chat or not member:
+        return
+    if chat.type not in ("group", "supergroup"):
+        log.info("Qrup deyil (tip=%s), keçildi", chat.type)
+        return
+    if member.new_chat_member.status not in ("member", "administrator"):
         return
 
-    existing = get_group(chat.id)
-    if existing:
-        log.info("Qrup artıq qeydiyyatdadır: %s (%s)", chat.title, chat.id)
-        return
-
-    g = create_group(chat.id, chat.title or "", update.effective_user.id if update.effective_user else 0)
-    log.info("Yeni qrup qeydiyyat: %s (%s)", chat.title, chat.id)
+    owner_id = member.from_user.id if member.from_user else 0
+    g = get_group(chat.id)
+    if g:
+        log.info("Qrup artıq bazadadır: %s (%s)", chat.title, chat.id)
+        if g["activated"]:
+            return   # aktiv qrupa təkrar salam yazılmır
+    else:
+        g = create_group(chat.id, chat.title or "", owner_id)
+        log.info("Yeni qrup qeydiyyat: %s (%s)", chat.title, chat.id)
     await send_welcome(chat.id, g)
 
 
@@ -376,8 +390,11 @@ async def send_welcome(chat_id, g):
     )
     try:
         await bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="HTML")
-    except Exception as e:
-        log.error("Welcome xətası: %s", e)
+        log.info("Salam mesajı göndərildi: %s", chat_id)
+    except Exception:
+        log.exception(
+            "Salam mesajı göndərilmədi (chat=%s). Botun qrupda mesaj yazmaq icazəsi var?", chat_id
+        )
 
 
 # ---------------------------------------------------------------- /start
@@ -449,6 +466,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
+    log.error("Telegram bot xətası", exc_info=context.error)
+
+
 # ---------------------------------------------------------------- Test rejimi watcher
 async def test_mode_watcher():
     await asyncio.sleep(TEST_MINUTES * 60)
@@ -482,6 +503,7 @@ async def start_health_server():
 
 # ---------------------------------------------------------------- Main
 async def main():
+    global BOT_USERNAME
     init_db()
     await start_health_server()
 
@@ -491,12 +513,25 @@ async def main():
     tg_app.add_handler(
         ChatMemberHandler(handle_new_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
     )
+    tg_app.add_error_handler(on_error)
     await tg_app.initialize()
+
+    me = await tg_app.bot.get_me()
+    if not BOT_USERNAME:
+        BOT_USERNAME = me.username
+    log.info("Bot: @%s", me.username)
+
+    # Köhnə webhook və ya başqa yerdə işləyən nüsxə varsa polling işləməz
+    await tg_app.bot.delete_webhook(drop_pending_updates=False)
+
     await tg_app.start()
-    await tg_app.updater.start_polling()
+    # allowed_updates MƏCBURİ: Telegram əvvəlki ayarı yadda saxlayır və
+    # my_chat_member yeniliklərini göndərməyə bilər
+    await tg_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     log.info("Bot polling başladı")
 
     await userbot.start()
+    await userbot.get_dialogs()   # kanalın ID ilə tapılması üçün vacibdir
     log.info("Userbot işləyir")
 
     asyncio.create_task(test_mode_watcher())
