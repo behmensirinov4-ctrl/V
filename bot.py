@@ -1,10 +1,8 @@
 """
-OLD X SANDIQ BOT — FREE + VIP sistemi
-======================================
-FREE: 1 referal = 2 saat
-VIP:  2 referal = 30 dəqiqə (1 referal = 15 dəqiqə)
-FREE axın: SOURCE (+EXTRA_SOURCE) → FREE_TARGET + aktiv FREE qruplar
-VIP axın:  VIP_SOURCE → VIP_TARGET + aktiv VIP qruplar
+OLD X SANDIQ BOT — FREE + VIP sistemi + iki format dəstəyi
+===========================================================
+Format 1: TT-ID: @user, BOX: 20/16, RATIO: 1.25x, İZLEYİCİ: 16, ŞANS: %100
+Format 2: TT-ID > user, BOX: 50/1 👀 20, Ratio: 50.0 xu
 """
 
 import asyncio
@@ -76,9 +74,7 @@ OFFICIAL_CHANNEL_CHAT = "@" + OFFICIAL_CHANNEL_URL.rstrip("/").split("/")[-1]
 REQUIRE_SUB = os.getenv("REQUIRE_SUB", "1").strip() not in ("0", "false", "no")
 WARN_MINUTES = int(os.getenv("WARN_MINUTES", "10"))
 
-# FREE: 1 referal = 2 saat
 REF_HOURS = float(os.getenv("REF_HOURS", "2"))
-# VIP: 2 referal = 30 dəqiqə -> 1 referal = 15 dəqiqə = 0.25 saat
 VIP_REF_HOURS = float(os.getenv("VIP_REF_HOURS", "0.25"))
 
 ADMIN_IDS = {ADMIN_ID} | {
@@ -536,12 +532,14 @@ def count_referrals(ref_code: str) -> int:
 
 
 # ---------------------------------------------------------------- Mesaj təhlili
-RE_USER = re.compile(r"TT[\s\-]*ID\s*:\s*@?([\w.\-]+)", re.IGNORECASE)
+# Format 1: TT-ID: @user, BOX: 20/16, RATIO: 1.25x, İZLEYİCİ: 16, ŞANS: %100
+# Format 2: TT-ID > user, BOX: 50/1 👀 20, Ratio: 50.0 xu
+RE_USER = re.compile(r"TT[\s\-]*ID\s*[:>]\s*@?([\w.\-]+)", re.IGNORECASE)
 RE_BOX = re.compile(r"BOX\s*:\s*(\d+\s*/\s*\d+)", re.IGNORECASE)
 RE_MOR = re.compile(r"MOR\s*~?\s*[ÇC]ANTA\s*:\s*(\d+\s*/\s*\d+)", re.IGNORECASE)
-RE_RATIO = re.compile(r"RATIO\s*:\s*([\d.,]+\s*x?)", re.IGNORECASE)
-RE_VIEWERS = re.compile(r"ZLEY\S*\s*:\s*(\d*)", re.IGNORECASE)
-RE_CHANCE = re.compile(r"[ŞS]ANS\s*:\s*%?\s*(\d+)", re.IGNORECASE)
+RE_RATIO = re.compile(r"RATIO\s*:\s*([\d.,]+)\s*([xX]?)", re.IGNORECASE)
+RE_VIEWERS = re.compile(r"(?:ZLEY\S*|👀)\s*:?\s*(\d+)", re.IGNORECASE)
+RE_CHANCE = re.compile(r"(?:[ŞS]ANS|EHTİMAL)\s*:\s*%?\s*(\d+)", re.IGNORECASE)
 
 
 def parse_message(text: str):
@@ -556,9 +554,16 @@ def parse_message(text: str):
     ratio = RE_RATIO.search(text)
     viewers = RE_VIEWERS.search(text)
     chance = RE_CHANCE.search(text)
-    ratio_v = ratio.group(1).replace(" ", "") if ratio else "-"
-    if ratio_v != "-" and not ratio_v.lower().endswith("x"):
-        ratio_v += "x"
+
+    ratio_v = "-"
+    if ratio:
+        ratio_v = ratio.group(1).replace(" ", "")
+        suffix = ratio.group(2) or ""
+        if suffix.lower() == "x":
+            ratio_v += "x"
+        else:
+            ratio_v += "x"
+
     return {
         "kind": kind,
         "username": user.group(1),
@@ -585,15 +590,20 @@ def build_post_text(data: dict, kind: str, vip: bool = False) -> str:
         if kind == "box"
         else f"🟣 Mor çanta: <b>{e(data['value'])}</b>"
     )
+    chance_line = (
+        f"🎯 Qazanma ehtimalı: %{e(data['chance'])}\n"
+        if data["chance"] != "-"
+        else ""
+    )
     return (
-        "" + ("👑 <b>VIP SANDIQ BİLDİRİŞİ</b>\n\n" if vip else "")
+        ("" + "👑 <b>VIP SANDIQ BİLDİRİŞİ</b>\n\n" if vip else "")
         + "🎁 <b>TİKTOK CANLI YAYIM MÜKAFATI</b>\n\n"
         f"👤 İstifadəçi: @{e(data['username'])}\n"
         f"{value_line}\n"
         f"📊 Qazanma əmsalı: {e(data['ratio'])}\n"
         f"👁 İzləyici sayı: {e(data['viewers'])}\n"
-        f"🎯 Qazanma ehtimalı: %{e(data['chance'])}\n\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"{chance_line}"
+        "\n━━━━━━━━━━━━━━━━━━\n\n"
         "📢 Mükafatdan yararlanmaq üçün canlı yayıma keçid edin.\n\n"
         f"👑 Layihənin qurucusu: {FOUNDER_TAG}"
     )
@@ -643,12 +653,11 @@ send_lock = asyncio.Lock()
 
 
 async def send_safe(chat_id, text: str, url: str) -> bool:
-    """Telegram limitinə (429) dözümlü göndərmə."""
     for _ in range(3):
         try:
             async with send_lock:
                 await send_post(chat_id, text, url)
-                await asyncio.sleep(0.05)   # saniyədə ~20 mesaj
+                await asyncio.sleep(0.05)
             return True
         except Exception as e:
             m = re.search(r'"retry_after":\s*(\d+)', str(e))
@@ -678,7 +687,6 @@ async def process_source_message(msg_id: int, chat_id: int):
             return
         url = extract_url(message) or f"https://www.tiktok.com/@{data['username']}/live"
 
-        # hədəflər: VIP axın -> VIP kanal + aktiv VIP qruplar; FREE axın -> FREE kanal + aktiv FREE qruplar
         targets = []
         if is_vip_feed:
             if VIP_TARGET:
@@ -1964,7 +1972,6 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def backup_watcher():
-    """Hər gecə 03:00-da bazanı adminə göndərir."""
     while True:
         now = datetime.now()
         nxt = now.replace(hour=3, minute=0, second=0, microsecond=0)
@@ -1998,7 +2005,7 @@ async def start_health_server():
 
 # ---------------------------------------------------------------- Main
 async def main():
-    global BOT_USERNAME
+    global BOT_USERNAME, VIP_SOURCE_ID
     init_db()
     await start_health_server()
 
@@ -2028,7 +2035,6 @@ async def main():
 
     await userbot.start()
     await userbot.get_dialogs()
-    global VIP_SOURCE_ID
     for src in SOURCES:
         try:
             FREE_SOURCE_IDS.add(await userbot.get_peer_id(src))
