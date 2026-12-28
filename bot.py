@@ -1,7 +1,7 @@
 """
 🇦🇿 TİKTOK SANDIQ AZ — Bot
 ===========================
-KEY sistemi (TSAZ-XXXXXX), FREE + VIP, iki mənbə, çoxformat dəstəyi
+KEY sistemi (TSAZ-XXXXXX), FREE + VIP, iki mənbə, iki format
 """
 
 import asyncio
@@ -535,33 +535,12 @@ def count_referrals(ref_code: str) -> int:
 
 
 # ---------------------------------------------------------------- Mesaj təhlili
-# Köhnə format: TT-ID: @user, BOX: 20/16, RATIO: 1.25x, İZLEYİCİ: 16, ŞANS: %100
-# Yeni format: TT-ID > user, BOX: 50/1 👀 20, Ratio: 50.0 xu
-# Türk formatı: gönderen: @user, kutu: 111/20, izleyici: Bilinmiyor, oran: 5.55, şans: N/A
-RE_USER = re.compile(
-    r"(?:TT[\s\-]*ID|gönderen|gonderen|istifadəçi|kullanıcı)\s*[:>]\s*@?([\w.\-]+)",
-    re.IGNORECASE,
-)
-RE_BOX = re.compile(
-    r"(?:BOX|kutu|qutu|sandıq|sandik)\s*:\s*(\d+\s*/\s*\d+)",
-    re.IGNORECASE,
-)
-RE_MOR = re.compile(
-    r"(?:MOR\s*~?\s*[ÇC]ANTA|mor\s*çanta)\s*:\s*(\d+\s*/\s*\d+)",
-    re.IGNORECASE,
-)
-RE_RATIO = re.compile(
-    r"(?:RATIO|oran|əmsal)\s*:\s*([\d.,]+)\s*([xX]?)",
-    re.IGNORECASE,
-)
-RE_VIEWERS = re.compile(
-    r"(?:ZLEY\S*|izleyici|izləyici|👀)\s*:?\s*(\d+|Bilinmiyor|bilinmir|N/A)?",
-    re.IGNORECASE,
-)
-RE_CHANCE = re.compile(
-    r"(?:[ŞS]ANS|ehtimal|🎯)\s*:\s*%?\s*(\d+|N/A)?",
-    re.IGNORECASE,
-)
+RE_USER = re.compile(r"TT[\s\-]*ID\s*[:>]\s*@?([\w.\-]+)", re.IGNORECASE)
+RE_BOX = re.compile(r"BOX\s*:\s*(\d+\s*/\s*\d+)", re.IGNORECASE)
+RE_MOR = re.compile(r"MOR\s*~?\s*[ÇC]ANTA\s*:\s*(\d+\s*/\s*\d+)", re.IGNORECASE)
+RE_RATIO = re.compile(r"RATIO\s*:\s*([\d.,]+)\s*([xX]?)", re.IGNORECASE)
+RE_VIEWERS = re.compile(r"(?:ZLEY\S*|👀)\s*:?\s*(\d+)", re.IGNORECASE)
+RE_CHANCE = re.compile(r"(?:[ŞS]ANS|EHTİMAL)\s*:\s*%?\s*(\d+)", re.IGNORECASE)
 
 
 def parse_message(text: str):
@@ -581,25 +560,13 @@ def parse_message(text: str):
     if ratio:
         ratio_v = ratio.group(1).replace(" ", "") + "x"
 
-    viewers_v = "0"
-    if viewers:
-        v = (viewers.group(1) or "").strip()
-        if v and v.lower() not in ("bilinmiyor", "bilinmir", "naməlum", "n/a"):
-            viewers_v = v
-
-    chance_v = "-"
-    if chance:
-        c = (chance.group(1) or "").strip()
-        if c and c.upper() != "N/A":
-            chance_v = c
-
     return {
         "kind": kind,
         "username": user.group(1),
         "value": value.replace(" ", ""),
         "ratio": ratio_v,
-        "viewers": viewers_v,
-        "chance": chance_v,
+        "viewers": (viewers.group(1) if viewers and viewers.group(1) else "0"),
+        "chance": (chance.group(1) if chance else "-"),
     }
 
 
