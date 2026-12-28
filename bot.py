@@ -3,7 +3,8 @@ OLD X SANDIQ BOT — FREE + VIP sistemi
 ======================================
 FREE: 1 referal = 2 saat
 VIP:  2 referal = 30 dəqiqə (1 referal = 15 dəqiqə)
-VIP üçün ayrıca 2 kanal: VIP_SOURCE → VIP_TARGET
+FREE axın: SOURCE (+EXTRA_SOURCE) → FREE_TARGET + aktiv FREE qruplar
+VIP axın:  VIP_SOURCE → VIP_TARGET + aktiv VIP qruplar
 """
 
 import asyncio
@@ -65,6 +66,7 @@ SOURCE = parse_chat(require_env("SOURCE_CHAT_ID"))
 EXTRA_SOURCE = parse_chat(os.getenv("EXTRA_SOURCE_ID", "0") or "0")
 VIP_SOURCE = parse_chat(os.getenv("VIP_SOURCE_CHAT_ID", "0") or "0")
 VIP_TARGET = parse_chat(os.getenv("VIP_TARGET_CHAT_ID", "0") or "0")
+FREE_TARGET = parse_chat(os.getenv("FREE_TARGET_CHAT_ID", "0") or "0")
 
 ADMIN_ID = int(require_env("ADMIN_ID"))
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
@@ -204,6 +206,15 @@ def init_db():
                 action TEXT,
                 details TEXT,
                 created_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        _db.execute("""
+            CREATE TABLE IF NOT EXISTS posted (
+                src_chat TEXT NOT NULL,
+                msg_id INTEGER NOT NULL,
+                target TEXT NOT NULL,
+                created_at TEXT DEFAULT (datetime('now')),
+                PRIMARY KEY (src_chat, msg_id, target)
             )
         """)
         for ddl in (
@@ -461,6 +472,30 @@ def get_active_groups():
         return _db.execute("SELECT * FROM groups WHERE activated=1").fetchall()
 
 
+def get_active_free_groups():
+    deactivate_expired()
+    with _db_lock:
+        return _db.execute("SELECT * FROM groups WHERE activated=1 AND vip=0").fetchall()
+
+
+def already_posted(src_chat, msg_id, target) -> bool:
+    with _db_lock:
+        return _db.execute(
+            "SELECT 1 FROM posted WHERE src_chat=? AND msg_id=? AND target=?",
+            (str(src_chat), msg_id, str(target)),
+        ).fetchone() is not None
+
+
+def mark_posted(src_chat, msg_id, target):
+    with _db_lock:
+        _db.execute(
+            "INSERT OR IGNORE INTO posted(src_chat, msg_id, target) VALUES(?, ?, ?)",
+            (str(src_chat), msg_id, str(target)),
+        )
+        _db.execute("DELETE FROM posted WHERE created_at < datetime('now', '-3 day')")
+        _db.commit()
+
+
 def get_active_vip_groups():
     deactivate_expired()
     with _db_lock:
@@ -543,7 +578,7 @@ def extract_url(message):
     return None
 
 
-def build_post_text(data: dict, kind: str) -> str:
+def build_post_text(data: dict, kind: str, vip: bool = False) -> str:
     e = lambda v: html.escape(str(v))
     value_line = (
         f"📦 Sandıq: <b>{e(data['value'])}</b>"
@@ -551,7 +586,8 @@ def build_post_text(data: dict, kind: str) -> str:
         else f"🟣 Mor çanta: <b>{e(data['value'])}</b>"
     )
     return (
-        "🎁 <b>TİKTOK CANLI YAYIM MÜKAFATI</b>\n\n"
+        "" + ("👑 <b>VIP SANDIQ BİLDİRİŞİ</b>\n\n" if vip else "")
+        + "🎁 <b>TİKTOK CANLI YAYIM MÜKAFATI</b>\n\n"
         f"👤 İstifadəçi: @{e(data['username'])}\n"
         f"{value_line}\n"
         f"📊 Qazanma əmsalı: {e(data['ratio'])}\n"
@@ -601,6 +637,27 @@ async def send_post(chat_id, text: str, url: str):
 
 # ---------------------------------------------------------------- Userbot
 in_progress = set()
+FREE_SOURCE_IDS: set = set()
+VIP_SOURCE_ID = None
+send_lock = asyncio.Lock()
+
+
+async def send_safe(chat_id, text: str, url: str) -> bool:
+    """Telegram limitinə (429) dözümlü göndərmə."""
+    for _ in range(3):
+        try:
+            async with send_lock:
+                await send_post(chat_id, text, url)
+                await asyncio.sleep(0.05)   # saniyədə ~20 mesaj
+            return True
+        except Exception as e:
+            m = re.search(r'"retry_after":\s*(\d+)', str(e))
+            if m:
+                await asyncio.sleep(int(m.group(1)) + 1)
+                continue
+            log.error("Göndərmə xətası (%s): %s", chat_id, e)
+            return False
+    return False
 
 
 async def process_source_message(msg_id: int, chat_id: int):
@@ -609,6 +666,10 @@ async def process_source_message(msg_id: int, chat_id: int):
         return
     in_progress.add(key)
     try:
+        is_vip_feed = VIP_SOURCE_ID is not None and chat_id == VIP_SOURCE_ID
+        is_free_feed = chat_id in FREE_SOURCE_IDS
+        if not (is_vip_feed or is_free_feed):
+            return
         message = await userbot.get_messages(chat_id, ids=msg_id)
         if message is None:
             return
@@ -617,53 +678,50 @@ async def process_source_message(msg_id: int, chat_id: int):
             return
         url = extract_url(message) or f"https://www.tiktok.com/@{data['username']}/live"
 
-        # VIP mənbədən gəlirsə, VIP hədəfə göndər
-        if chat_id == VIP_SOURCE and VIP_TARGET:
-            groups = [{"chat_id": VIP_TARGET, "box_enabled": 1, "mor_enabled": 1}]
-            log.info("VIP mənbədən gəldi, VIP hədəfə göndərilir")
+        # hədəflər: VIP axın -> VIP kanal + aktiv VIP qruplar; FREE axın -> FREE kanal + aktiv FREE qruplar
+        targets = []
+        if is_vip_feed:
+            if VIP_TARGET:
+                targets.append({"chat_id": VIP_TARGET, "box_enabled": 1, "mor_enabled": 1})
+            targets += [dict(g) for g in get_active_vip_groups()]
         else:
-            groups = get_active_groups()
+            if FREE_TARGET:
+                targets.append({"chat_id": FREE_TARGET, "box_enabled": 1, "mor_enabled": 1})
+            targets += [dict(g) for g in get_active_free_groups()]
 
-        if not groups:
-            log.info("Aktiv qrup yoxdur")
+        if not targets:
+            log.info("Hədəf yoxdur (%s)", "VIP" if is_vip_feed else "FREE")
             return
-        text = build_post_text(data, data["kind"])
+        text = build_post_text(data, data["kind"], vip=is_vip_feed)
         sent = 0
-        for g in groups:
+        for g in targets:
             if data["kind"] == "box" and not g["box_enabled"]:
                 continue
             if data["kind"] == "mor" and not g["mor_enabled"]:
                 continue
-            try:
-                await send_post(g["chat_id"], text, url)
+            if already_posted(chat_id, msg_id, g["chat_id"]):
+                continue
+            if await send_safe(g["chat_id"], text, url):
+                mark_posted(chat_id, msg_id, g["chat_id"])
                 sent += 1
-            except Exception as e:
-                log.error("Xəta (%s): %s", g["chat_id"], e)
-        log.info("Göndərildi: @%s → %s qrup", data["username"], sent)
+        log.info("[%s] @%s -> %s hədəf", "VIP" if is_vip_feed else "FREE", data["username"], sent)
     except Exception:
         log.exception("Xəta (id=%s)", msg_id)
     finally:
         in_progress.discard(key)
 
 
-@userbot.on(events.NewMessage(chats=SOURCES))
+_ALL_SOURCES = list(SOURCES) + ([VIP_SOURCE] if VIP_SOURCE else [])
+
+
+@userbot.on(events.NewMessage(chats=_ALL_SOURCES))
 async def on_source_new(event):
     asyncio.create_task(process_source_message(event.message.id, event.chat_id))
 
 
-@userbot.on(events.MessageEdited(chats=SOURCES))
+@userbot.on(events.MessageEdited(chats=_ALL_SOURCES))
 async def on_source_edit(event):
     asyncio.create_task(process_source_message(event.message.id, event.chat_id))
-
-
-if VIP_SOURCE and VIP_TARGET:
-    @userbot.on(events.NewMessage(chats=VIP_SOURCE))
-    async def on_vip_source(event):
-        asyncio.create_task(process_source_message(event.message.id, event.chat_id))
-
-    @userbot.on(events.MessageEdited(chats=VIP_SOURCE))
-    async def on_vip_edit(event):
-        asyncio.create_task(process_source_message(event.message.id, event.chat_id))
 
 
 # ---------------------------------------------------------------- Ümumi köməkçilər
@@ -1113,6 +1171,17 @@ async def cmd_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     p = get_promo(code)
     if not p:
         await update.message.reply_text("❌ Promokod tapılmadı.")
+        return
+    g0 = get_group(chat.id)
+    if g0 and g0["vip"] and not p["vip"]:
+        await update.message.reply_text(
+            "❌ Bu qrup VIP qrupdur. Yenidən aktivləşdirmək üçün VIP promokod lazımdır."
+        )
+        return
+    if g0 and g0["activated"] and not g0["vip"] and p["vip"]:
+        await update.message.reply_text(
+            "❌ Bu qrup hazırda FREE aktivdir. Müddət bitdikdən sonra VIP promokod istifadə edin."
+        )
         return
     ok, msg = use_promo(code, user.id, chat.id)
     if not ok:
@@ -1861,6 +1930,54 @@ async def expiry_watcher():
             log.exception("Expiry watcher xətası")
 
 
+# ---------------------------------------------------------------- Ehtiyat nüsxə
+def make_backup_file() -> str:
+    path = DB_PATH + ".backup"
+    with _db_lock:
+        dst = sqlite3.connect(path)
+        try:
+            _db.backup(dst)
+        finally:
+            dst.close()
+    return path
+
+
+async def send_backup(chat_id):
+    path = await asyncio.to_thread(make_backup_file)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
+    with open(path, "rb") as f:
+        await bot.send_document(
+            chat_id=chat_id, document=f, filename=f"sandiq_{stamp}.db",
+            caption=f"🗄 Baza ehtiyat nüsxəsi — {stamp}",
+        )
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id) or update.effective_chat.type != "private":
+        return
+    try:
+        await send_backup(update.effective_chat.id)
+        log_admin(update.effective_user.id, "backup", "manual")
+    except Exception as e:
+        log.exception("Backup xətası")
+        await update.message.reply_text(f"❌ Backup alınmadı: {e}")
+
+
+async def backup_watcher():
+    """Hər gecə 03:00-da bazanı adminə göndərir."""
+    while True:
+        now = datetime.now()
+        nxt = now.replace(hour=3, minute=0, second=0, microsecond=0)
+        if nxt <= now:
+            nxt += timedelta(days=1)
+        await asyncio.sleep((nxt - now).total_seconds())
+        try:
+            await send_backup(ADMIN_ID)
+            log.info("Gecə backup göndərildi")
+        except Exception:
+            log.exception("Gecə backup xətası")
+
+
 # ---------------------------------------------------------------- Health server
 async def handle_http(reader, writer):
     try:
@@ -1889,6 +2006,7 @@ async def main():
     tg_app.add_handler(CommandHandler("start", cmd_start))
     tg_app.add_handler(CommandHandler("promo", cmd_promo))
     tg_app.add_handler(CommandHandler("admin", cmd_admin))
+    tg_app.add_handler(CommandHandler("backup", cmd_backup))
     tg_app.add_handler(CallbackQueryHandler(on_callback))
     tg_app.add_handler(
         ChatMemberHandler(handle_new_chat_member, ChatMemberHandler.MY_CHAT_MEMBER)
@@ -1910,9 +2028,22 @@ async def main():
 
     await userbot.start()
     await userbot.get_dialogs()
-    log.info("Userbot işləyir. Mənbələr: %s, VIP: %s", SOURCES, VIP_SOURCE)
+    global VIP_SOURCE_ID
+    for src in SOURCES:
+        try:
+            FREE_SOURCE_IDS.add(await userbot.get_peer_id(src))
+        except Exception:
+            log.error("FREE mənbə tapılmadı: %s", src)
+    if VIP_SOURCE:
+        try:
+            VIP_SOURCE_ID = await userbot.get_peer_id(VIP_SOURCE)
+        except Exception:
+            log.error("VIP mənbə tapılmadı: %s", VIP_SOURCE)
+    log.info("Userbot işləyir. FREE mənbələr: %s | VIP mənbə: %s | FREE hədəf: %s | VIP hədəf: %s",
+             FREE_SOURCE_IDS, VIP_SOURCE_ID, FREE_TARGET or "-", VIP_TARGET or "-")
 
     asyncio.create_task(expiry_watcher())
+    asyncio.create_task(backup_watcher())
 
     await userbot.run_until_disconnected()
 
